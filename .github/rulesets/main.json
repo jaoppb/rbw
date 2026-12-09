@@ -24,6 +24,23 @@
         "required_review_thread_resolution": false,
         "allowed_merge_methods": ["merge"]
       }
+    },
+    {
+      "type": "required_status_checks",
+      "parameters": {
+        "strict_required_status_checks_policy": false,
+        "do_not_enforce_on_create": false,
+        "required_status_checks": [
+          { "context": "Workspace Check & Test", "integration_id": 15368 },
+          { "context": "Flake Check", "integration_id": 15368 },
+          { "context": "Release Build (amd64)", "integration_id": 15368 },
+          { "context": "Release Build (arm64)", "integration_id": 15368 },
+          { "context": "macOS", "integration_id": 15368 },
+          { "context": "Android Check", "integration_id": 15368 },
+          { "context": "Audit Issue Workflow Rules", "integration_id": 15368 },
+          { "context": "Changelog Check", "integration_id": 15368 }
+        ]
+      }
     }
   ]
 }

@@ -56,14 +56,15 @@ deny-advisories:
 workflows-check:
     actionlint
 
-# Audit GitHub Actions workflows (alias for workflows-check).
-actions-check: workflows-check
+# Audit GitHub Actions workflows and pinned action references.
+actions-check:
+    tools actions check
 
 # Run every check that needs no network.
-check-offline: fmt-check lint doc-check deny test
+check-offline: fmt-check lint doc-check deny workflows-check test
 
 # Run every check, including network-dependent audits.
-check: check-offline deny-advisories
+check: check-offline deny-advisories actions-check
 
 # Build the static Nix release package and verify static linking and completions.
 build-release:
