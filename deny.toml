@@ -16,6 +16,13 @@ ignore = [
     # this is only a warning about being unmaintained, the only known
     # undefined behavior is in a function we don't use
     "RUSTSEC-2025-0069",
+    # transitive via ssh-agent-lib -> ssh-key -> p256/p384/p521; no 0.5.x fix
+    "RUSTSEC-2026-0387",
+    # humantime is unmaintained; tracked in follow-up issue for replacement
+    "RUSTSEC-2026-0542",
+    # curve25519-dalek 4.1.3 AVX-512 backend bug only affects nightly/AVX-512;
+    # held back by ed25519-dalek 2.2.0 via ssh-agent-lib
+    "RUSTSEC-2026-0620",
 ]
 
 [bans]
@@ -27,23 +34,32 @@ deny = [
 skip = [
     # https://github.com/darfink/region-rs/pull/25
     { name = "bitflags", version = "1.3.2" },
-    { name = "bitflags", version = "2.4.1" },
-    # ssh-agent-lib is holding this back
-    { name = "thiserror", version = "1.0.69" },
-    { name = "thiserror", version = "2.0.17" },
-    { name = "thiserror-impl", version = "1.0.69" },
-    { name = "thiserror-impl", version = "2.0.17" },
-    # until the rand 0.8 -> 0.9 transition finished making its way through
-    # the crate ecosystem
-    { name = "rand", version = "0.8.5" },
-    { name = "rand", version = "0.9.2" },
+    { name = "bitflags", version = "2.13.2" },
+    # reqwest 0.12 uses base64 0.22 while hyper-util uses base64 0.23
+    { name = "base64", version = "0.22.1" },
+    { name = "base64", version = "0.23.1" },
+    # petgraph 0.8 uses hashbrown 0.15 while indexmap 2.14 uses hashbrown 0.17
+    { name = "hashbrown", version = "0.15.5" },
+    { name = "hashbrown", version = "0.17.2" },
+    # curve25519-dalek-derive uses syn 2 while other proc-macros use syn 3
+    { name = "syn", version = "2.0.119" },
+    { name = "syn", version = "3.0.10" },
+    # until the rand 0.8 -> 0.9 transition finishes across the ecosystem
+    { name = "rand", version = "0.8.8" },
+    { name = "rand", version = "0.9.5" },
     { name = "rand_core", version = "0.6.4" },
-    { name = "rand_core", version = "0.9.3" },
+    { name = "rand_core", version = "0.9.5" },
     { name = "rand_chacha", version = "0.3.1" },
     { name = "rand_chacha", version = "0.9.0" },
-    { name = "getrandom", version = "0.2.16" },
+    { name = "getrandom", version = "0.2.17" },
     { name = "getrandom", version = "0.3.4" },
+    { name = "getrandom", version = "0.4.4" },
 ]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 
 [licenses]
 version = 2
