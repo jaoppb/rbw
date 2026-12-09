@@ -14,3 +14,5 @@ pre-push:
       run: if [ -n "${RBW_DEVSHELL:-}" ]; then just deny-advisories; else nix develop --command just deny-advisories; fi
     repo-check:
       run: if [ -n "${RBW_DEVSHELL:-}" ]; then just repo-check; else nix develop --command just repo-check; fi
+    actions-check:
+      run: if [ -n "${RBW_DEVSHELL:-}" ]; then just actions-check; else nix develop --command just actions-check; fi

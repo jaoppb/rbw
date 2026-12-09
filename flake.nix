@@ -16,6 +16,7 @@
   outputs = { self, nixpkgs, rust-overlay, tools }:
     let
       forAllSystems = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ];
+      forDevShellSystems = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
       pkgsFor = system: import nixpkgs {
         inherit system;
         overlays = [ rust-overlay.overlays.default ];
@@ -111,10 +112,12 @@
         }
       );
 
-      devShells = forAllSystems (system:
+      devShells = forDevShellSystems (system:
         let
           pkgs = pkgsFor system;
-          rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
+          rustToolchain = (pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml).override {
+            targets = [ "aarch64-linux-android" ];
+          };
         in
         {
           default = pkgs.mkShell {
