@@ -75,13 +75,18 @@ pub async fn send_two_factor_email(
         .await
 }
 
+#[derive(Clone, Copy)]
+pub struct KdfConfig {
+    pub kdf: crate::api::KdfType,
+    pub iterations: u32,
+    pub memory: Option<u32>,
+    pub parallelism: Option<u32>,
+}
+
 pub fn unlock<S: std::hash::BuildHasher>(
     email: &str,
     password: &crate::locked::Password,
-    kdf: crate::api::KdfType,
-    iterations: u32,
-    memory: Option<u32>,
-    parallelism: Option<u32>,
+    kdf_config: KdfConfig,
     protected_key: &str,
     protected_private_key: &str,
     protected_org_keys: &std::collections::HashMap<String, String, S>,
@@ -92,10 +97,10 @@ pub fn unlock<S: std::hash::BuildHasher>(
     let identity = crate::identity::Identity::new(
         email,
         password,
-        kdf,
-        iterations,
-        memory,
-        parallelism,
+        kdf_config.kdf,
+        kdf_config.iterations,
+        kdf_config.memory,
+        kdf_config.parallelism,
     )?;
 
     let protected_key =
@@ -112,21 +117,17 @@ pub fn unlock<S: std::hash::BuildHasher>(
 
     let protected_private_key =
         crate::cipherstring::CipherString::new(protected_private_key)?;
-    let private_key =
-        match protected_private_key.decrypt_locked_symmetric(&key) {
-            Ok(private_key) => crate::locked::PrivateKey::new(private_key),
-            Err(e) => return Err(e),
-        };
+    let private_key = crate::locked::PrivateKey::new(
+        protected_private_key.decrypt_locked_symmetric(&key)?,
+    );
 
     let mut org_keys = std::collections::HashMap::new();
     for (org_id, protected_org_key) in protected_org_keys {
         let protected_org_key =
             crate::cipherstring::CipherString::new(protected_org_key)?;
-        let org_key =
-            match protected_org_key.decrypt_locked_asymmetric(&private_key) {
-                Ok(org_key) => crate::locked::Keys::new(org_key),
-                Err(e) => return Err(e),
-            };
+        let org_key = crate::locked::Keys::new(
+            protected_org_key.decrypt_locked_asymmetric(&private_key)?,
+        );
         org_keys.insert(org_id.clone(), org_key);
     }
 
@@ -202,57 +203,21 @@ pub fn edit(
     access_token: &str,
     refresh_token: &str,
     user_id: Option<&str>,
-    id: &str,
-    org_id: Option<&str>,
-    name: &str,
-    data: &crate::db::EntryData,
-    fields: &[crate::db::Field],
-    notes: Option<&str>,
-    folder_uuid: Option<&str>,
-    history: &[crate::db::HistoryEntry],
+    cipher: &crate::api::CipherEdit<'_>,
 ) -> Result<(Option<String>, ())> {
     with_exchange_refresh_token(access_token, refresh_token, |access_token| {
-        edit_once(
-            access_token,
-            user_id,
-            id,
-            org_id,
-            name,
-            data,
-            fields,
-            notes,
-            folder_uuid,
-            history,
-        )
+        edit_once(access_token, user_id, cipher)
     })
 }
 
 fn edit_once(
     access_token: &str,
     user_id: Option<&str>,
-    id: &str,
-    org_id: Option<&str>,
-    name: &str,
-    data: &crate::db::EntryData,
-    fields: &[crate::db::Field],
-    notes: Option<&str>,
-    folder_uuid: Option<&str>,
-    history: &[crate::db::HistoryEntry],
+    cipher: &crate::api::CipherEdit<'_>,
 ) -> Result<()> {
     let encrypted_for = resolve_user_id(user_id, access_token)?;
     let (client, _) = api_client()?;
-    client.edit(
-        access_token,
-        id,
-        org_id,
-        name,
-        data,
-        fields,
-        notes,
-        folder_uuid,
-        history,
-        &encrypted_for,
-    )?;
+    client.edit(access_token, cipher, &encrypted_for)?;
     Ok(())
 }
 
@@ -272,16 +237,18 @@ fn remove_once(access_token: &str, id: &str) -> Result<()> {
     Ok(())
 }
 
+pub type FolderList = Vec<(String, String)>;
+
 pub fn list_folders(
     access_token: &str,
     refresh_token: &str,
-) -> Result<(Option<String>, Vec<(String, String)>)> {
+) -> Result<(Option<String>, FolderList)> {
     with_exchange_refresh_token(access_token, refresh_token, |access_token| {
         list_folders_once(access_token)
     })
 }
 
-fn list_folders_once(access_token: &str) -> Result<Vec<(String, String)>> {
+fn list_folders_once(access_token: &str) -> Result<FolderList> {
     let (client, _) = api_client()?;
     client.folders(access_token)
 }

@@ -307,26 +307,160 @@ impl Config {
     }
 }
 
-fn main() {
-    let opt = Opt::parse();
-
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("info"),
-    )
-    .format(|buf, record| {
-        if let Some((terminal_size::Width(w), _)) =
-            terminal_size::terminal_size()
-        {
-            let out = format!("{}: {}", record.level(), record.args());
-            writeln!(buf, "{}", textwrap::fill(&out, usize::from(w) - 1))
-        } else {
-            writeln!(buf, "{}: {}", record.level(), record.args())
+fn gen_completions(shell: CompletionShell) {
+    match shell {
+        CompletionShell::Bash => {
+            clap_complete::generate(
+                clap_complete::Shell::Bash,
+                &mut Opt::command(),
+                "rbw",
+                &mut std::io::stdout(),
+            );
+            println!("{}", include_str!("completion/rbw.bash"));
         }
-    })
-    .init();
+        CompletionShell::Fish => {
+            clap_complete::generate(
+                clap_complete::Shell::Fish,
+                &mut Opt::command(),
+                "rbw",
+                &mut std::io::stdout(),
+            );
+            println!("{}", include_str!("completion/rbw.fish"));
+        }
+        CompletionShell::Zsh => {
+            clap_complete::generate(
+                clap_complete::Shell::Zsh,
+                &mut Opt::command(),
+                "rbw",
+                &mut std::io::stdout(),
+            );
+            println!("{}", include_str!("completion/rbw.zsh"));
+        }
+        CompletionShell::Powershell => {
+            clap_complete::generate(
+                clap_complete::Shell::PowerShell,
+                &mut Opt::command(),
+                "rbw",
+                &mut std::io::stdout(),
+            );
+        }
+        CompletionShell::Elvish => {
+            clap_complete::generate(
+                clap_complete::Shell::Elvish,
+                &mut Opt::command(),
+                "rbw",
+                &mut std::io::stdout(),
+            );
+        }
+        CompletionShell::Nushell => {
+            clap_complete::generate(
+                clap_complete_nushell::Nushell,
+                &mut Opt::command(),
+                "rbw",
+                &mut std::io::stdout(),
+            );
+        }
+        CompletionShell::Fig => {
+            clap_complete::generate(
+                clap_complete_fig::Fig,
+                &mut Opt::command(),
+                "rbw",
+                &mut std::io::stdout(),
+            );
+        }
+    }
+}
 
-    let subcommand_name = opt.subcommand_name();
-    let res = match opt {
+#[allow(clippy::struct_excessive_bools)]
+struct GetArgs {
+    find_args: FindArgs,
+    field: Option<String>,
+    full: bool,
+    raw: bool,
+    clipboard: bool,
+    list_fields: bool,
+}
+
+fn run_get(args: &GetArgs) -> anyhow::Result<()> {
+    commands::get(
+        args.find_args.needle.clone(),
+        args.find_args.user.as_deref(),
+        args.find_args.folder.as_deref(),
+        commands::GetOptions {
+            field: args.field.as_deref(),
+            full: args.full,
+            raw: args.raw,
+            clipboard: args.clipboard,
+            ignore_case: args.find_args.ignorecase,
+            list_fields: args.list_fields,
+        },
+    )
+}
+
+#[allow(clippy::struct_excessive_bools)]
+struct GenerateArgs<'a> {
+    len: usize,
+    name: Option<&'a str>,
+    user: Option<&'a str>,
+    uri: &'a [String],
+    folder: Option<&'a str>,
+    no_symbols: bool,
+    only_numbers: bool,
+    nonconfusables: bool,
+    diceware: bool,
+}
+
+fn parse_uris(
+    uri: &[String],
+) -> Vec<(String, Option<rbw::api::UriMatchType>)> {
+    uri.iter()
+        // XXX not sure what the ui for specifying the match type
+        // should be
+        .map(|uri| (uri.clone(), None))
+        .collect()
+}
+
+fn run_generate(args: &GenerateArgs<'_>) -> anyhow::Result<()> {
+    let ty = if args.no_symbols {
+        rbw::pwgen::Type::NoSymbols
+    } else if args.only_numbers {
+        rbw::pwgen::Type::Numbers
+    } else if args.nonconfusables {
+        rbw::pwgen::Type::NonConfusables
+    } else if args.diceware {
+        rbw::pwgen::Type::Diceware
+    } else {
+        rbw::pwgen::Type::AllChars
+    };
+    commands::generate(
+        args.name,
+        args.user,
+        &parse_uris(args.uri),
+        args.folder,
+        args.len,
+        ty,
+    )
+}
+
+fn run_find_action(
+    find_args: FindArgs,
+    action: fn(
+        commands::Needle,
+        Option<&str>,
+        Option<&str>,
+        bool,
+    ) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    action(
+        find_args.needle,
+        find_args.user.as_deref(),
+        find_args.folder.as_deref(),
+        find_args.ignorecase,
+    )
+}
+
+fn run(opt: Opt) -> anyhow::Result<()> {
+    match opt {
         Opt::Config { config } => match config {
             Config::Show => commands::config_show(),
             Config::Set { key, value } => commands::config_set(&key, &value),
@@ -346,20 +480,17 @@ fn main() {
             #[cfg(feature = "clipboard")]
             clipboard,
             list_fields,
-        } => commands::get(
-            find_args.needle.clone(),
-            find_args.user.as_deref(),
-            find_args.folder.as_deref(),
-            field.as_deref(),
+        } => run_get(&GetArgs {
+            find_args,
+            field,
             full,
             raw,
             #[cfg(feature = "clipboard")]
             clipboard,
             #[cfg(not(feature = "clipboard"))]
-            false,
-            find_args.ignorecase,
+            clipboard: false,
             list_fields,
-        ),
+        }),
         Opt::Search {
             term,
             fields,
@@ -370,16 +501,17 @@ fn main() {
             find_args,
             #[cfg(feature = "clipboard")]
             clipboard,
-        } => commands::code(
-            find_args.needle,
-            find_args.user.as_deref(),
-            find_args.folder.as_deref(),
-            #[cfg(feature = "clipboard")]
-            clipboard,
+        } => {
             #[cfg(not(feature = "clipboard"))]
-            false,
-            find_args.ignorecase,
-        ),
+            let clipboard = false;
+            commands::code(
+                find_args.needle,
+                find_args.user.as_deref(),
+                find_args.folder.as_deref(),
+                clipboard,
+                find_args.ignorecase,
+            )
+        }
         Opt::Add {
             name,
             user,
@@ -388,11 +520,7 @@ fn main() {
         } => commands::add(
             &name,
             user.as_deref(),
-            &uri.iter()
-                // XXX not sure what the ui for specifying the match type
-                // should be
-                .map(|uri| (uri.clone(), None))
-                .collect::<Vec<_>>(),
+            &parse_uris(&uri),
             folder.as_deref(),
         ),
         Opt::Generate {
@@ -405,118 +533,54 @@ fn main() {
             only_numbers,
             nonconfusables,
             diceware,
-        } => {
-            let ty = if no_symbols {
-                rbw::pwgen::Type::NoSymbols
-            } else if only_numbers {
-                rbw::pwgen::Type::Numbers
-            } else if nonconfusables {
-                rbw::pwgen::Type::NonConfusables
-            } else if diceware {
-                rbw::pwgen::Type::Diceware
-            } else {
-                rbw::pwgen::Type::AllChars
-            };
-            commands::generate(
-                name.as_deref(),
-                user.as_deref(),
-                &uri.iter()
-                    // XXX not sure what the ui for specifying the match type
-                    // should be
-                    .map(|uri| (uri.clone(), None))
-                    .collect::<Vec<_>>(),
-                folder.as_deref(),
-                len,
-                ty,
-            )
+        } => run_generate(&GenerateArgs {
+            len,
+            name: name.as_deref(),
+            user: user.as_deref(),
+            uri: &uri,
+            folder: folder.as_deref(),
+            no_symbols,
+            only_numbers,
+            nonconfusables,
+            diceware,
+        }),
+        Opt::Edit { find_args } => run_find_action(find_args, commands::edit),
+        Opt::Remove { find_args } => {
+            run_find_action(find_args, commands::remove)
         }
-        Opt::Edit { find_args } => commands::edit(
-            find_args.needle,
-            find_args.user.as_deref(),
-            find_args.folder.as_deref(),
-            find_args.ignorecase,
-        ),
-        Opt::Remove { find_args } => commands::remove(
-            find_args.needle,
-            find_args.user.as_deref(),
-            find_args.folder.as_deref(),
-            find_args.ignorecase,
-        ),
-        Opt::History { find_args } => commands::history(
-            find_args.needle,
-            find_args.user.as_deref(),
-            find_args.folder.as_deref(),
-            find_args.ignorecase,
-        ),
+        Opt::History { find_args } => {
+            run_find_action(find_args, commands::history)
+        }
         Opt::Lock => commands::lock(),
         Opt::Purge => commands::purge(),
         Opt::StopAgent => commands::stop_agent(),
         Opt::GenCompletions { shell } => {
-            match shell {
-                CompletionShell::Bash => {
-                    clap_complete::generate(
-                        clap_complete::Shell::Bash,
-                        &mut Opt::command(),
-                        "rbw",
-                        &mut std::io::stdout(),
-                    );
-                    println!("{}", include_str!("completion/rbw.bash"));
-                }
-                CompletionShell::Fish => {
-                    clap_complete::generate(
-                        clap_complete::Shell::Fish,
-                        &mut Opt::command(),
-                        "rbw",
-                        &mut std::io::stdout(),
-                    );
-                    println!("{}", include_str!("completion/rbw.fish"));
-                }
-                CompletionShell::Zsh => {
-                    clap_complete::generate(
-                        clap_complete::Shell::Zsh,
-                        &mut Opt::command(),
-                        "rbw",
-                        &mut std::io::stdout(),
-                    );
-                    println!("{}", include_str!("completion/rbw.zsh"));
-                }
-                CompletionShell::Powershell => {
-                    clap_complete::generate(
-                        clap_complete::Shell::PowerShell,
-                        &mut Opt::command(),
-                        "rbw",
-                        &mut std::io::stdout(),
-                    );
-                }
-                CompletionShell::Elvish => {
-                    clap_complete::generate(
-                        clap_complete::Shell::Elvish,
-                        &mut Opt::command(),
-                        "rbw",
-                        &mut std::io::stdout(),
-                    );
-                }
-                CompletionShell::Nushell => {
-                    clap_complete::generate(
-                        clap_complete_nushell::Nushell,
-                        &mut Opt::command(),
-                        "rbw",
-                        &mut std::io::stdout(),
-                    );
-                }
-                CompletionShell::Fig => {
-                    clap_complete::generate(
-                        clap_complete_fig::Fig,
-                        &mut Opt::command(),
-                        "rbw",
-                        &mut std::io::stdout(),
-                    );
-                }
-            }
+            gen_completions(shell);
             Ok(())
         }
     }
-    .with_context(|| format!("rbw {subcommand_name}"));
+}
+
+fn main() {
+    let opt = Opt::parse();
+
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("info"),
+    )
+    .format(|buf, record| {
+        if let Some((terminal_size::Width(w), _)) =
+            terminal_size::terminal_size()
+        {
+            let out = format!("{}: {}", record.level(), record.args());
+            writeln!(buf, "{}", textwrap::fill(&out, usize::from(w) - 1))
+        } else {
+            writeln!(buf, "{}: {}", record.level(), record.args())
+        }
+    })
+    .init();
+
+    let subcommand_name = opt.subcommand_name();
+    let res = run(opt).with_context(|| format!("rbw {subcommand_name}"));
 
     if let Err(e) = res {
         eprintln!("{e:#}");
