@@ -211,17 +211,15 @@ impl DecryptedSearchCipher {
         )
     }
 
+    #[allow(clippy::struct_excessive_bools)]
     fn matches(
         &self,
         needle: &Needle,
         username: Option<&str>,
         folder: Option<&str>,
-        ignore_case: bool,
-        strict_username: bool,
-        strict_folder: bool,
-        exact: bool,
+        flags: MatchFlags,
     ) -> bool {
-        let match_str = match (ignore_case, exact) {
+        let match_str = match (flags.ignore_case, flags.exact) {
             (true, true) => |field: &str, search_term: &str| {
                 field.to_lowercase() == search_term.to_lowercase()
             },
@@ -243,7 +241,7 @@ impl DecryptedSearchCipher {
                 }
             }
             (Some(_), None) => {
-                if strict_folder {
+                if flags.strict_folder {
                     return false;
                 }
             }
@@ -260,7 +258,7 @@ impl DecryptedSearchCipher {
                 }
             }
             (Some(_), None) => {
-                if strict_username {
+                if flags.strict_username {
                     return false;
                 }
             }
@@ -408,6 +406,20 @@ impl DecryptedCipher {
         }
     }
 
+    fn display_custom_field(&self, field: &str, clipboard: bool) {
+        for f in &self.fields {
+            if let Some(name) = &f.name {
+                if name.to_lowercase().as_str().contains(field) {
+                    val_display_or_store(
+                        clipboard,
+                        f.value.as_deref().unwrap_or(""),
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
     fn display_field(&self, desc: &str, field: &str, clipboard: bool) {
         let field = field.to_lowercase();
         let field = field.as_str();
@@ -417,53 +429,14 @@ impl DecryptedCipher {
                 totp,
                 uris,
                 ..
-            } => match field.parse() {
-                Ok(Field::Notes) => {
-                    if let Some(notes) = &self.notes {
-                        val_display_or_store(clipboard, notes);
-                    }
-                }
-                Ok(Field::Username) => {
-                    if let Some(username) = &username {
-                        val_display_or_store(clipboard, username);
-                    }
-                }
-                Ok(Field::Totp) => {
-                    if let Some(totp) = totp {
-                        match generate_totp(totp) {
-                            Ok(code) => {
-                                val_display_or_store(clipboard, &code);
-                            }
-                            Err(e) => {
-                                eprintln!("{e}");
-                            }
-                        }
-                    }
-                }
-                Ok(Field::Uris) => {
-                    if let Some(uris) = uris {
-                        let uri_strs: Vec<_> =
-                            uris.iter().map(|uri| uri.uri.clone()).collect();
-                        val_display_or_store(clipboard, &uri_strs.join("\n"));
-                    }
-                }
-                Ok(Field::Password) => {
-                    self.display_short(desc, clipboard);
-                }
-                _ => {
-                    for f in &self.fields {
-                        if let Some(name) = &f.name {
-                            if name.to_lowercase().as_str().contains(field) {
-                                val_display_or_store(
-                                    clipboard,
-                                    f.value.as_deref().unwrap_or(""),
-                                );
-                                break;
-                            }
-                        }
-                    }
-                }
-            },
+            } => self.display_login_field(
+                desc,
+                field,
+                clipboard,
+                username.as_deref(),
+                totp.as_deref(),
+                uris.as_deref(),
+            ),
             DecryptedData::Card {
                 cardholder_name,
                 brand,
@@ -471,182 +444,24 @@ impl DecryptedCipher {
                 exp_year,
                 code,
                 ..
-            } => match field.parse() {
-                Ok(Field::CardNumber) => {
-                    self.display_short(desc, clipboard);
-                }
-                Ok(Field::Expiration) => {
-                    if let (Some(month), Some(year)) = (exp_month, exp_year) {
-                        val_display_or_store(
-                            clipboard,
-                            &format!("{month}/{year}"),
-                        );
-                    }
-                }
-                Ok(Field::ExpMonth) => {
-                    if let Some(exp_month) = exp_month {
-                        val_display_or_store(clipboard, exp_month);
-                    }
-                }
-                Ok(Field::ExpYear) => {
-                    if let Some(exp_year) = exp_year {
-                        val_display_or_store(clipboard, exp_year);
-                    }
-                }
-                Ok(Field::Cvv) => {
-                    if let Some(code) = code {
-                        val_display_or_store(clipboard, code);
-                    }
-                }
-                Ok(Field::Name | Field::Cardholder) => {
-                    if let Some(cardholder_name) = cardholder_name {
-                        val_display_or_store(clipboard, cardholder_name);
-                    }
-                }
-                Ok(Field::Brand) => {
-                    if let Some(brand) = brand {
-                        val_display_or_store(clipboard, brand);
-                    }
-                }
-                Ok(Field::Notes) => {
-                    if let Some(notes) = &self.notes {
-                        val_display_or_store(clipboard, notes);
-                    }
-                }
-                _ => {
-                    for f in &self.fields {
-                        if let Some(name) = &f.name {
-                            if name.to_lowercase().as_str().contains(field) {
-                                val_display_or_store(
-                                    clipboard,
-                                    f.value.as_deref().unwrap_or(""),
-                                );
-                                break;
-                            }
-                        }
-                    }
-                }
-            },
-            DecryptedData::Identity {
-                address1,
-                address2,
-                address3,
-                city,
-                state,
-                postal_code,
-                country,
-                phone,
-                email,
-                ssn,
-                license_number,
-                passport_number,
-                username,
-                ..
-            } => match field.parse() {
-                Ok(Field::Name) => {
-                    self.display_short(desc, clipboard);
-                }
-                Ok(Field::Email) => {
-                    if let Some(email) = email {
-                        val_display_or_store(clipboard, email);
-                    }
-                }
-                Ok(Field::Address) => {
-                    let mut strs = vec![];
-                    if let Some(address1) = address1 {
-                        strs.push(address1.clone());
-                    }
-                    if let Some(address2) = address2 {
-                        strs.push(address2.clone());
-                    }
-                    if let Some(address3) = address3 {
-                        strs.push(address3.clone());
-                    }
-                    if !strs.is_empty() {
-                        val_display_or_store(clipboard, &strs.join("\n"));
-                    }
-                }
-                Ok(Field::City) => {
-                    if let Some(city) = city {
-                        val_display_or_store(clipboard, city);
-                    }
-                }
-                Ok(Field::State) => {
-                    if let Some(state) = state {
-                        val_display_or_store(clipboard, state);
-                    }
-                }
-                Ok(Field::PostalCode) => {
-                    if let Some(postal_code) = postal_code {
-                        val_display_or_store(clipboard, postal_code);
-                    }
-                }
-                Ok(Field::Country) => {
-                    if let Some(country) = country {
-                        val_display_or_store(clipboard, country);
-                    }
-                }
-                Ok(Field::Phone) => {
-                    if let Some(phone) = phone {
-                        val_display_or_store(clipboard, phone);
-                    }
-                }
-                Ok(Field::Ssn) => {
-                    if let Some(ssn) = ssn {
-                        val_display_or_store(clipboard, ssn);
-                    }
-                }
-                Ok(Field::License) => {
-                    if let Some(license_number) = license_number {
-                        val_display_or_store(clipboard, license_number);
-                    }
-                }
-                Ok(Field::Passport) => {
-                    if let Some(passport_number) = passport_number {
-                        val_display_or_store(clipboard, passport_number);
-                    }
-                }
-                Ok(Field::Username) => {
-                    if let Some(username) = username {
-                        val_display_or_store(clipboard, username);
-                    }
-                }
-                Ok(Field::Notes) => {
-                    if let Some(notes) = &self.notes {
-                        val_display_or_store(clipboard, notes);
-                    }
-                }
-                _ => {
-                    for f in &self.fields {
-                        if let Some(name) = &f.name {
-                            if name.to_lowercase().as_str().contains(field) {
-                                val_display_or_store(
-                                    clipboard,
-                                    f.value.as_deref().unwrap_or(""),
-                                );
-                                break;
-                            }
-                        }
-                    }
-                }
-            },
+            } => self.display_card_field(
+                desc,
+                field,
+                clipboard,
+                cardholder_name.as_deref(),
+                brand.as_deref(),
+                exp_month.as_deref(),
+                exp_year.as_deref(),
+                code.as_deref(),
+            ),
+            DecryptedData::Identity { .. } => {
+                self.display_identity_field(desc, field, clipboard);
+            }
             DecryptedData::SecureNote => match field.parse() {
                 Ok(Field::Notes) => {
                     self.display_short(desc, clipboard);
                 }
-                _ => {
-                    for f in &self.fields {
-                        if let Some(name) = &f.name {
-                            if name.to_lowercase().as_str().contains(field) {
-                                val_display_or_store(
-                                    clipboard,
-                                    f.value.as_deref().unwrap_or(""),
-                                );
-                                break;
-                            }
-                        }
-                    }
-                }
+                _ => self.display_custom_field(field, clipboard),
             },
             DecryptedData::SshKey {
                 fingerprint,
@@ -671,158 +486,185 @@ impl DecryptedCipher {
                         val_display_or_store(clipboard, notes);
                     }
                 }
-                _ => {
-                    for f in &self.fields {
-                        if let Some(name) = &f.name {
-                            if name.to_lowercase().as_str().contains(field) {
-                                val_display_or_store(
-                                    clipboard,
-                                    f.value.as_deref().unwrap_or(""),
-                                );
-                                break;
-                            }
+                _ => self.display_custom_field(field, clipboard),
+            },
+        }
+    }
+
+    fn display_login_field(
+        &self,
+        desc: &str,
+        field: &str,
+        clipboard: bool,
+        username: Option<&str>,
+        totp: Option<&str>,
+        uris: Option<&[DecryptedUri]>,
+    ) {
+        match field.parse() {
+            Ok(Field::Notes) => {
+                if let Some(notes) = &self.notes {
+                    val_display_or_store(clipboard, notes);
+                }
+            }
+            Ok(Field::Username) => {
+                if let Some(username) = username {
+                    val_display_or_store(clipboard, username);
+                }
+            }
+            Ok(Field::Totp) => {
+                if let Some(totp) = totp {
+                    match generate_totp(totp) {
+                        Ok(code) => {
+                            val_display_or_store(clipboard, &code);
                         }
+                        Err(e) => eprintln!("{e}"),
                     }
                 }
-            },
+            }
+            Ok(Field::Uris) => {
+                if let Some(uris) = uris {
+                    let uri_strs: Vec<_> =
+                        uris.iter().map(|uri| uri.uri.clone()).collect();
+                    val_display_or_store(clipboard, &uri_strs.join("\n"));
+                }
+            }
+            Ok(Field::Password) => {
+                self.display_short(desc, clipboard);
+            }
+            _ => self.display_custom_field(field, clipboard),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn display_card_field(
+        &self,
+        desc: &str,
+        field: &str,
+        clipboard: bool,
+        cardholder_name: Option<&str>,
+        brand: Option<&str>,
+        exp_month: Option<&str>,
+        exp_year: Option<&str>,
+        code: Option<&str>,
+    ) {
+        match field.parse() {
+            Ok(Field::CardNumber) => {
+                self.display_short(desc, clipboard);
+            }
+            Ok(Field::Expiration) => {
+                if let (Some(month), Some(year)) = (exp_month, exp_year) {
+                    val_display_or_store(
+                        clipboard,
+                        &format!("{month}/{year}"),
+                    );
+                }
+            }
+            Ok(Field::ExpMonth) => {
+                if let Some(exp_month) = exp_month {
+                    val_display_or_store(clipboard, exp_month);
+                }
+            }
+            Ok(Field::ExpYear) => {
+                if let Some(exp_year) = exp_year {
+                    val_display_or_store(clipboard, exp_year);
+                }
+            }
+            Ok(Field::Cvv) => {
+                if let Some(code) = code {
+                    val_display_or_store(clipboard, code);
+                }
+            }
+            Ok(Field::Name | Field::Cardholder) => {
+                if let Some(cardholder_name) = cardholder_name {
+                    val_display_or_store(clipboard, cardholder_name);
+                }
+            }
+            Ok(Field::Brand) => {
+                if let Some(brand) = brand {
+                    val_display_or_store(clipboard, brand);
+                }
+            }
+            Ok(Field::Notes) => {
+                if let Some(notes) = &self.notes {
+                    val_display_or_store(clipboard, notes);
+                }
+            }
+            _ => self.display_custom_field(field, clipboard),
+        }
+    }
+
+    fn display_identity_field(
+        &self,
+        desc: &str,
+        field: &str,
+        clipboard: bool,
+    ) {
+        let DecryptedData::Identity {
+            address1,
+            address2,
+            address3,
+            city,
+            state,
+            postal_code,
+            country,
+            phone,
+            email,
+            ssn,
+            license_number,
+            passport_number,
+            username,
+            ..
+        } = &self.data
+        else {
+            unreachable!();
+        };
+        let value = match field.parse() {
+            Ok(Field::Name) => {
+                self.display_short(desc, clipboard);
+                return;
+            }
+            Ok(Field::Email) => email.as_deref(),
+            Ok(Field::Address) => {
+                let strs: Vec<_> = [address1, address2, address3]
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .collect();
+                if !strs.is_empty() {
+                    val_display_or_store(clipboard, &strs.join("\n"));
+                }
+                return;
+            }
+            Ok(Field::City) => city.as_deref(),
+            Ok(Field::State) => state.as_deref(),
+            Ok(Field::PostalCode) => postal_code.as_deref(),
+            Ok(Field::Country) => country.as_deref(),
+            Ok(Field::Phone) => phone.as_deref(),
+            Ok(Field::Ssn) => ssn.as_deref(),
+            Ok(Field::License) => license_number.as_deref(),
+            Ok(Field::Passport) => passport_number.as_deref(),
+            Ok(Field::Username) => username.as_deref(),
+            Ok(Field::Notes) => self.notes.as_deref(),
+            _ => {
+                self.display_custom_field(field, clipboard);
+                return;
+            }
+        };
+        if let Some(value) = value {
+            val_display_or_store(clipboard, value);
         }
     }
 
     fn display_long(&self, desc: &str, clipboard: bool) {
         match &self.data {
-            DecryptedData::Login {
-                username,
-                totp,
-                uris,
-                ..
-            } => {
-                let mut displayed = self.display_short(desc, clipboard);
-                displayed |=
-                    display_field("Username", username.as_deref(), clipboard);
-                displayed |=
-                    display_field("TOTP Secret", totp.as_deref(), clipboard);
-
-                if let Some(uris) = uris {
-                    for uri in uris {
-                        displayed |=
-                            display_field("URI", Some(&uri.uri), clipboard);
-                        let match_type =
-                            uri.match_type.map(|ty| format!("{ty}"));
-                        displayed |= display_field(
-                            "Match type",
-                            match_type.as_deref(),
-                            clipboard,
-                        );
-                    }
-                }
-
-                for field in &self.fields {
-                    displayed |= display_field(
-                        field.name.as_deref().unwrap_or("(null)"),
-                        Some(field.value.as_deref().unwrap_or("")),
-                        clipboard,
-                    );
-                }
-
-                if let Some(notes) = &self.notes {
-                    if displayed {
-                        println!();
-                    }
-                    println!("{notes}");
-                }
+            DecryptedData::Login { .. } => {
+                self.display_long_login(desc, clipboard);
             }
-            DecryptedData::Card {
-                cardholder_name,
-                brand,
-                exp_month,
-                exp_year,
-                code,
-                ..
-            } => {
-                let mut displayed = false;
-
-                displayed |= self.display_short(desc, clipboard);
-                if let (Some(exp_month), Some(exp_year)) =
-                    (exp_month, exp_year)
-                {
-                    println!("Expiration: {exp_month}/{exp_year}");
-                    displayed = true;
-                }
-                displayed |= display_field("CVV", code.as_deref(), clipboard);
-                displayed |= display_field(
-                    "Name",
-                    cardholder_name.as_deref(),
-                    clipboard,
-                );
-                displayed |=
-                    display_field("Brand", brand.as_deref(), clipboard);
-
-                if let Some(notes) = &self.notes {
-                    if displayed {
-                        println!();
-                    }
-                    println!("{notes}");
-                }
+            DecryptedData::Card { .. } => {
+                self.display_long_card(desc, clipboard);
             }
-            DecryptedData::Identity {
-                address1,
-                address2,
-                address3,
-                city,
-                state,
-                postal_code,
-                country,
-                phone,
-                email,
-                ssn,
-                license_number,
-                passport_number,
-                username,
-                ..
-            } => {
-                let mut displayed = self.display_short(desc, clipboard);
-
-                displayed |=
-                    display_field("Address", address1.as_deref(), clipboard);
-                displayed |=
-                    display_field("Address", address2.as_deref(), clipboard);
-                displayed |=
-                    display_field("Address", address3.as_deref(), clipboard);
-                displayed |=
-                    display_field("City", city.as_deref(), clipboard);
-                displayed |=
-                    display_field("State", state.as_deref(), clipboard);
-                displayed |= display_field(
-                    "Postcode",
-                    postal_code.as_deref(),
-                    clipboard,
-                );
-                displayed |=
-                    display_field("Country", country.as_deref(), clipboard);
-                displayed |=
-                    display_field("Phone", phone.as_deref(), clipboard);
-                displayed |=
-                    display_field("Email", email.as_deref(), clipboard);
-                displayed |= display_field("SSN", ssn.as_deref(), clipboard);
-                displayed |= display_field(
-                    "License",
-                    license_number.as_deref(),
-                    clipboard,
-                );
-                displayed |= display_field(
-                    "Passport",
-                    passport_number.as_deref(),
-                    clipboard,
-                );
-                displayed |=
-                    display_field("Username", username.as_deref(), clipboard);
-
-                if let Some(notes) = &self.notes {
-                    if displayed {
-                        println!();
-                    }
-                    println!("{notes}");
-                }
+            DecryptedData::Identity { .. } => {
+                self.display_long_identity(desc, clipboard);
             }
             DecryptedData::SecureNote => {
                 self.display_short(desc, clipboard);
@@ -834,23 +676,132 @@ impl DecryptedCipher {
                     fingerprint.as_deref(),
                     clipboard,
                 );
-
-                for field in &self.fields {
-                    displayed |= display_field(
-                        field.name.as_deref().unwrap_or("(null)"),
-                        Some(field.value.as_deref().unwrap_or("")),
-                        clipboard,
-                    );
-                }
-
-                if let Some(notes) = &self.notes {
-                    if displayed {
-                        println!();
-                    }
-                    println!("{notes}");
-                }
+                displayed |= self.display_custom_fields_long(clipboard);
+                self.display_notes_long(displayed);
             }
         }
+    }
+
+    fn display_custom_fields_long(&self, clipboard: bool) -> bool {
+        let mut displayed = false;
+        for field in &self.fields {
+            displayed |= display_field(
+                field.name.as_deref().unwrap_or("(null)"),
+                Some(field.value.as_deref().unwrap_or("")),
+                clipboard,
+            );
+        }
+        displayed
+    }
+
+    fn display_notes_long(&self, displayed: bool) {
+        if let Some(notes) = &self.notes {
+            if displayed {
+                println!();
+            }
+            println!("{notes}");
+        }
+    }
+
+    fn display_long_login(&self, desc: &str, clipboard: bool) {
+        let DecryptedData::Login {
+            username,
+            totp,
+            uris,
+            ..
+        } = &self.data
+        else {
+            unreachable!();
+        };
+        let mut displayed = self.display_short(desc, clipboard);
+        displayed |=
+            display_field("Username", username.as_deref(), clipboard);
+        displayed |= display_field("TOTP Secret", totp.as_deref(), clipboard);
+
+        if let Some(uris) = uris {
+            for uri in uris {
+                displayed |= display_field("URI", Some(&uri.uri), clipboard);
+                let match_type = uri.match_type.map(|ty| format!("{ty}"));
+                displayed |= display_field(
+                    "Match type",
+                    match_type.as_deref(),
+                    clipboard,
+                );
+            }
+        }
+
+        displayed |= self.display_custom_fields_long(clipboard);
+        self.display_notes_long(displayed);
+    }
+
+    fn display_long_card(&self, desc: &str, clipboard: bool) {
+        let DecryptedData::Card {
+            cardholder_name,
+            brand,
+            exp_month,
+            exp_year,
+            code,
+            ..
+        } = &self.data
+        else {
+            unreachable!();
+        };
+        let mut displayed = self.display_short(desc, clipboard);
+        let exp_displayed = if let (Some(exp_month), Some(exp_year)) =
+            (exp_month, exp_year)
+        {
+            println!("Expiration: {exp_month}/{exp_year}");
+            true
+        } else {
+            false
+        };
+        displayed |= exp_displayed;
+        displayed |= display_field("CVV", code.as_deref(), clipboard);
+        displayed |=
+            display_field("Name", cardholder_name.as_deref(), clipboard);
+        displayed |= display_field("Brand", brand.as_deref(), clipboard);
+        self.display_notes_long(displayed);
+    }
+
+    fn display_long_identity(&self, desc: &str, clipboard: bool) {
+        let DecryptedData::Identity {
+            address1,
+            address2,
+            address3,
+            city,
+            state,
+            postal_code,
+            country,
+            phone,
+            email,
+            ssn,
+            license_number,
+            passport_number,
+            username,
+            ..
+        } = &self.data
+        else {
+            unreachable!();
+        };
+        let mut displayed = self.display_short(desc, clipboard);
+        for (label, value) in [
+            ("Address", address1),
+            ("Address", address2),
+            ("Address", address3),
+            ("City", city),
+            ("State", state),
+            ("Postcode", postal_code),
+            ("Country", country),
+            ("Phone", phone),
+            ("Email", email),
+            ("SSN", ssn),
+            ("License", license_number),
+            ("Passport", passport_number),
+            ("Username", username),
+        ] {
+            displayed |= display_field(label, value.as_deref(), clipboard);
+        }
+        self.display_notes_long(displayed);
     }
 
     /// This implementation mirror the `fn display_fied` method on which field to list
@@ -904,71 +855,9 @@ impl DecryptedCipher {
                     println!("{}", Field::Brand);
                 }
             }
-
-            DecryptedData::Identity {
-                address1,
-                address2,
-                address3,
-                city,
-                state,
-                postal_code,
-                country,
-                phone,
-                email,
-                ssn,
-                license_number,
-                passport_number,
-                username,
-                title,
-                first_name,
-                middle_name,
-                last_name,
-                ..
-            } => {
-                if [title, first_name, middle_name, last_name]
-                    .iter()
-                    .any(|f| f.is_some())
-                {
-                    // the display_field combines all these fields together.
-                    println!("name");
-                }
-                if email.is_some() {
-                    println!("{}", Field::Email);
-                }
-                if [address1, address2, address3].iter().any(|f| f.is_some())
-                {
-                    // the display_field combines all these fields together.
-                    println!("address");
-                }
-                if city.is_some() {
-                    println!("{}", Field::City);
-                }
-                if state.is_some() {
-                    println!("{}", Field::State);
-                }
-                if postal_code.is_some() {
-                    println!("{}", Field::PostalCode);
-                }
-                if country.is_some() {
-                    println!("{}", Field::Country);
-                }
-                if phone.is_some() {
-                    println!("{}", Field::Phone);
-                }
-                if ssn.is_some() {
-                    println!("{}", Field::Ssn);
-                }
-                if license_number.is_some() {
-                    println!("{}", Field::License);
-                }
-                if passport_number.is_some() {
-                    println!("{}", Field::Passport);
-                }
-                if username.is_some() {
-                    println!("{}", Field::Username);
-                }
+            DecryptedData::Identity { .. } => {
+                self.display_identity_fields_list();
             }
-
             DecryptedData::SecureNote => (), // handled at the end
             DecryptedData::SshKey {
                 fingerprint,
@@ -990,6 +879,61 @@ impl DecryptedCipher {
         for f in &self.fields {
             if let Some(name) = &f.name {
                 println!("{name}");
+            }
+        }
+    }
+
+    fn display_identity_fields_list(&self) {
+        let DecryptedData::Identity {
+            address1,
+            address2,
+            address3,
+            city,
+            state,
+            postal_code,
+            country,
+            phone,
+            email,
+            ssn,
+            license_number,
+            passport_number,
+            username,
+            title,
+            first_name,
+            middle_name,
+            last_name,
+            ..
+        } = &self.data
+        else {
+            unreachable!();
+        };
+        if [title, first_name, middle_name, last_name]
+            .iter()
+            .any(|f| f.is_some())
+        {
+            // the display_field combines all these fields together.
+            println!("name");
+        }
+        if email.is_some() {
+            println!("{}", Field::Email);
+        }
+        if [address1, address2, address3].iter().any(|f| f.is_some()) {
+            // the display_field combines all these fields together.
+            println!("address");
+        }
+        for (present, field) in [
+            (city.is_some(), Field::City),
+            (state.is_some(), Field::State),
+            (postal_code.is_some(), Field::PostalCode),
+            (country.is_some(), Field::Country),
+            (phone.is_some(), Field::Phone),
+            (ssn.is_some(), Field::Ssn),
+            (license_number.is_some(), Field::License),
+            (passport_number.is_some(), Field::Passport),
+            (username.is_some(), Field::Username),
+        ] {
+            if present {
+                println!("{field}");
             }
         }
     }
@@ -1383,17 +1327,31 @@ pub fn list(fields: &[String], raw: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[allow(clippy::fn_params_excessive_bools)]
+#[derive(Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
+struct MatchFlags {
+    ignore_case: bool,
+    strict_username: bool,
+    strict_folder: bool,
+    exact: bool,
+}
+
+#[derive(Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct GetOptions<'a> {
+    pub field: Option<&'a str>,
+    pub full: bool,
+    pub raw: bool,
+    pub clipboard: bool,
+    pub ignore_case: bool,
+    pub list_fields: bool,
+}
+
 pub fn get(
     needle: Needle,
     user: Option<&str>,
     folder: Option<&str>,
-    field: Option<&str>,
-    full: bool,
-    raw: bool,
-    clipboard: bool,
-    ignore_case: bool,
-    list_fields: bool,
+    opts: GetOptions<'_>,
 ) -> anyhow::Result<()> {
     unlock()?;
 
@@ -1406,18 +1364,18 @@ pub fn get(
     );
 
     let (_, decrypted) =
-        find_entry(&db, needle, user, folder, ignore_case)
+        find_entry(&db, needle, user, folder, opts.ignore_case)
             .with_context(|| format!("couldn't find entry for '{desc}'"))?;
-    if list_fields {
+    if opts.list_fields {
         decrypted.display_fields_list();
-    } else if raw {
+    } else if opts.raw {
         decrypted.display_json(&desc)?;
-    } else if full {
-        decrypted.display_long(&desc, clipboard);
-    } else if let Some(field) = field {
-        decrypted.display_field(&desc, field, clipboard);
+    } else if opts.full {
+        decrypted.display_long(&desc, opts.clipboard);
+    } else if let Some(field) = opts.field {
+        decrypted.display_field(&desc, field, opts.clipboard);
     } else {
-        decrypted.display_short(&desc, clipboard);
+        decrypted.display_short(&desc, opts.clipboard);
     }
 
     Ok(())
@@ -1507,8 +1465,7 @@ pub fn search(
         .filter(|entry| {
             entry
                 .as_ref()
-                .map(|entry| entry.search_match(term, folder))
-                .unwrap_or(true)
+                .map_or(true, |entry| entry.search_match(term, folder))
         })
         .map(|entry| entry.map(std::convert::Into::into))
         .collect::<Result<_, anyhow::Error>>()?;
@@ -1775,61 +1732,11 @@ pub fn edit(
             .with_context(|| format!("couldn't find entry for '{desc}'"))?;
 
     let (data, fields, notes, history) = match &decrypted.data {
-        DecryptedData::Login { password, .. } => {
-            let mut contents =
-                format!("{}\n", password.as_deref().unwrap_or(""));
-            if let Some(notes) = decrypted.notes {
-                write!(contents, "\n{notes}\n").unwrap();
-            }
-
-            let contents = rbw::edit::edit(&contents, HELP_PW)?;
-
-            let (password, notes) = parse_editor(&contents);
-            let password = password
-                .map(|password| {
-                    crate::actions::encrypt(
-                        &password,
-                        entry.org_id.as_deref(),
-                    )
-                })
-                .transpose()?;
-            let notes = notes
-                .map(|notes| {
-                    crate::actions::encrypt(&notes, entry.org_id.as_deref())
-                })
-                .transpose()?;
-            let mut history = entry.history.clone();
-            let rbw::db::EntryData::Login {
-                username: entry_username,
-                password: entry_password,
-                uris: entry_uris,
-                totp: entry_totp,
-            } = &entry.data
-            else {
-                unreachable!();
-            };
-
-            if let Some(prev_password) = entry_password.clone() {
-                let new_history_entry = rbw::db::HistoryEntry {
-                    last_used_date: format!(
-                        "{}",
-                        humantime::format_rfc3339(
-                            std::time::SystemTime::now()
-                        )
-                    ),
-                    password: prev_password,
-                };
-                history.insert(0, new_history_entry);
-            }
-
-            let data = rbw::db::EntryData::Login {
-                username: entry_username.clone(),
-                password,
-                uris: entry_uris.clone(),
-                totp: entry_totp.clone(),
-            };
-            (data, entry.fields, notes, history)
-        }
+        DecryptedData::Login { password, .. } => edit_login(
+            &entry,
+            password.as_deref(),
+            decrypted.notes.as_deref(),
+        )?,
         DecryptedData::SecureNote => {
             let data = rbw::db::EntryData::SecureNote {};
 
@@ -1861,14 +1768,16 @@ pub fn edit(
         access_token,
         refresh_token,
         db.user_id.as_deref(),
-        &entry.id,
-        entry.org_id.as_deref(),
-        &entry.name,
-        &data,
-        &fields,
-        notes.as_deref(),
-        entry.folder_id.as_deref(),
-        &history,
+        &rbw::api::CipherEdit {
+            id: &entry.id,
+            org_id: entry.org_id.as_deref(),
+            name: &entry.name,
+            data: &data,
+            fields: &fields,
+            notes: notes.as_deref(),
+            folder_uuid: entry.folder_id.as_deref(),
+            history: &history,
+        },
     )? {
         db.access_token = Some(access_token);
         save_db(&db)?;
@@ -2060,10 +1969,12 @@ fn find_entry_raw(
                     needle,
                     username,
                     folder,
-                    ignore_case,
-                    strict_username,
-                    strict_folder,
-                    exact,
+                    MatchFlags {
+                        ignore_case,
+                        strict_username,
+                        strict_folder,
+                        exact,
+                    },
                 )
             })
             .cloned()
@@ -2379,240 +2290,7 @@ fn decrypt_cipher(entry: &rbw::db::Entry) -> anyhow::Result<DecryptedCipher> {
         })
         .collect::<anyhow::Result<_>>()?;
 
-    let data = match &entry.data {
-        rbw::db::EntryData::Login {
-            username,
-            password,
-            totp,
-            uris,
-        } => DecryptedData::Login {
-            username: decrypt_field(
-                Field::Username,
-                username.as_deref(),
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            ),
-            password: decrypt_field(
-                Field::Password,
-                password.as_deref(),
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            ),
-            totp: decrypt_field(
-                Field::Totp,
-                totp.as_deref(),
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            ),
-            uris: uris
-                .iter()
-                .map(|s| {
-                    decrypt_field(
-                        Field::Uris,
-                        Some(&s.uri),
-                        entry.key.as_deref(),
-                        entry.org_id.as_deref(),
-                    )
-                    .map(|uri| DecryptedUri {
-                        uri,
-                        match_type: s.match_type,
-                    })
-                })
-                .collect(),
-        },
-        rbw::db::EntryData::Card {
-            cardholder_name,
-            number,
-            brand,
-            exp_month,
-            exp_year,
-            code,
-        } => DecryptedData::Card {
-            cardholder_name: decrypt_field(
-                Field::Cardholder,
-                cardholder_name.as_deref(),
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            ),
-            number: decrypt_field(
-                Field::CardNumber,
-                number.as_deref(),
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            ),
-            brand: decrypt_field(
-                Field::Brand,
-                brand.as_deref(),
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            ),
-            exp_month: decrypt_field(
-                Field::ExpMonth,
-                exp_month.as_deref(),
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            ),
-            exp_year: decrypt_field(
-                Field::ExpYear,
-                exp_year.as_deref(),
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            ),
-            code: decrypt_field(
-                Field::Cvv,
-                code.as_deref(),
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            ),
-        },
-        rbw::db::EntryData::Identity {
-            title,
-            first_name,
-            middle_name,
-            last_name,
-            address1,
-            address2,
-            address3,
-            city,
-            state,
-            postal_code,
-            country,
-            phone,
-            email,
-            ssn,
-            license_number,
-            passport_number,
-            username,
-        } => DecryptedData::Identity {
-            title: decrypt_field(
-                Field::Title,
-                title.as_deref(),
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            ),
-            first_name: decrypt_field(
-                Field::FirstName,
-                first_name.as_deref(),
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            ),
-            middle_name: decrypt_field(
-                Field::MiddleName,
-                middle_name.as_deref(),
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            ),
-            last_name: decrypt_field(
-                Field::LastName,
-                last_name.as_deref(),
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            ),
-            address1: decrypt_field(
-                Field::Address1,
-                address1.as_deref(),
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            ),
-            address2: decrypt_field(
-                Field::Address2,
-                address2.as_deref(),
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            ),
-            address3: decrypt_field(
-                Field::Address3,
-                address3.as_deref(),
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            ),
-            city: decrypt_field(
-                Field::City,
-                city.as_deref(),
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            ),
-            state: decrypt_field(
-                Field::State,
-                state.as_deref(),
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            ),
-            postal_code: decrypt_field(
-                Field::PostalCode,
-                postal_code.as_deref(),
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            ),
-            country: decrypt_field(
-                Field::Country,
-                country.as_deref(),
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            ),
-            phone: decrypt_field(
-                Field::Phone,
-                phone.as_deref(),
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            ),
-            email: decrypt_field(
-                Field::Email,
-                email.as_deref(),
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            ),
-            ssn: decrypt_field(
-                Field::Ssn,
-                ssn.as_deref(),
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            ),
-            license_number: decrypt_field(
-                Field::License,
-                license_number.as_deref(),
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            ),
-            passport_number: decrypt_field(
-                Field::Passport,
-                passport_number.as_deref(),
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            ),
-            username: decrypt_field(
-                Field::Username,
-                username.as_deref(),
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            ),
-        },
-        rbw::db::EntryData::SecureNote => DecryptedData::SecureNote {},
-        rbw::db::EntryData::SshKey {
-            public_key,
-            fingerprint,
-            private_key,
-        } => DecryptedData::SshKey {
-            public_key: decrypt_field(
-                Field::PublicKey,
-                public_key.as_deref(),
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            ),
-            fingerprint: decrypt_field(
-                Field::Fingerprint,
-                fingerprint.as_deref(),
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            ),
-            private_key: decrypt_field(
-                Field::PrivateKey,
-                private_key.as_deref(),
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            ),
-        },
-    };
+    let data = decrypt_entry_data(entry);
 
     Ok(DecryptedCipher {
         id: entry.id.clone(),
@@ -2627,6 +2305,265 @@ fn decrypt_cipher(entry: &rbw::db::Entry) -> anyhow::Result<DecryptedCipher> {
         notes,
         history,
     })
+}
+
+type EditResult = (
+    rbw::db::EntryData,
+    Vec<rbw::db::Field>,
+    Option<String>,
+    Vec<rbw::db::HistoryEntry>,
+);
+
+fn edit_login(
+    entry: &rbw::db::Entry,
+    password: Option<&str>,
+    notes: Option<&str>,
+) -> anyhow::Result<EditResult> {
+    let mut contents = format!("{}\n", password.unwrap_or(""));
+    if let Some(notes) = notes {
+        write!(contents, "\n{notes}\n").unwrap();
+    }
+
+    let contents = rbw::edit::edit(&contents, HELP_PW)?;
+
+    let (password, notes) = parse_editor(&contents);
+    let password = password
+        .map(|password| {
+            crate::actions::encrypt(&password, entry.org_id.as_deref())
+        })
+        .transpose()?;
+    let notes = notes
+        .map(|notes| crate::actions::encrypt(&notes, entry.org_id.as_deref()))
+        .transpose()?;
+    let mut history = entry.history.clone();
+    let rbw::db::EntryData::Login {
+        username: entry_username,
+        password: entry_password,
+        uris: entry_uris,
+        totp: entry_totp,
+    } = &entry.data
+    else {
+        unreachable!();
+    };
+
+    if let Some(prev_password) = entry_password.clone() {
+        let new_history_entry = rbw::db::HistoryEntry {
+            last_used_date: format!(
+                "{}",
+                humantime::format_rfc3339(std::time::SystemTime::now())
+            ),
+            password: prev_password,
+        };
+        history.insert(0, new_history_entry);
+    }
+
+    let data = rbw::db::EntryData::Login {
+        username: entry_username.clone(),
+        password,
+        uris: entry_uris.clone(),
+        totp: entry_totp.clone(),
+    };
+    Ok((data, entry.fields.clone(), notes, history))
+}
+
+fn decrypt_entry_data(entry: &rbw::db::Entry) -> DecryptedData {
+    let key = entry.key.as_deref();
+    let org_id = entry.org_id.as_deref();
+    match &entry.data {
+        rbw::db::EntryData::Login {
+            username,
+            password,
+            totp,
+            uris,
+        } => DecryptedData::Login {
+            username: decrypt_field(
+                Field::Username,
+                username.as_deref(),
+                key,
+                org_id,
+            ),
+            password: decrypt_field(
+                Field::Password,
+                password.as_deref(),
+                key,
+                org_id,
+            ),
+            totp: decrypt_field(Field::Totp, totp.as_deref(), key, org_id),
+            uris: uris
+                .iter()
+                .map(|s| {
+                    decrypt_field(Field::Uris, Some(&s.uri), key, org_id).map(
+                        |uri| DecryptedUri {
+                            uri,
+                            match_type: s.match_type,
+                        },
+                    )
+                })
+                .collect(),
+        },
+        rbw::db::EntryData::Card {
+            cardholder_name,
+            number,
+            brand,
+            exp_month,
+            exp_year,
+            code,
+        } => DecryptedData::Card {
+            cardholder_name: decrypt_field(
+                Field::Cardholder,
+                cardholder_name.as_deref(),
+                key,
+                org_id,
+            ),
+            number: decrypt_field(
+                Field::CardNumber,
+                number.as_deref(),
+                key,
+                org_id,
+            ),
+            brand: decrypt_field(Field::Brand, brand.as_deref(), key, org_id),
+            exp_month: decrypt_field(
+                Field::ExpMonth,
+                exp_month.as_deref(),
+                key,
+                org_id,
+            ),
+            exp_year: decrypt_field(
+                Field::ExpYear,
+                exp_year.as_deref(),
+                key,
+                org_id,
+            ),
+            code: decrypt_field(Field::Cvv, code.as_deref(), key, org_id),
+        },
+        rbw::db::EntryData::Identity { .. } => decrypt_identity_data(entry),
+        rbw::db::EntryData::SecureNote => DecryptedData::SecureNote {},
+        rbw::db::EntryData::SshKey {
+            public_key,
+            fingerprint,
+            private_key,
+        } => DecryptedData::SshKey {
+            public_key: decrypt_field(
+                Field::PublicKey,
+                public_key.as_deref(),
+                key,
+                org_id,
+            ),
+            fingerprint: decrypt_field(
+                Field::Fingerprint,
+                fingerprint.as_deref(),
+                key,
+                org_id,
+            ),
+            private_key: decrypt_field(
+                Field::PrivateKey,
+                private_key.as_deref(),
+                key,
+                org_id,
+            ),
+        },
+    }
+}
+
+fn decrypt_identity_data(entry: &rbw::db::Entry) -> DecryptedData {
+    let rbw::db::EntryData::Identity {
+        title,
+        first_name,
+        middle_name,
+        last_name,
+        address1,
+        address2,
+        address3,
+        city,
+        state,
+        postal_code,
+        country,
+        phone,
+        email,
+        ssn,
+        license_number,
+        passport_number,
+        username,
+    } = &entry.data
+    else {
+        unreachable!();
+    };
+    let key = entry.key.as_deref();
+    let org_id = entry.org_id.as_deref();
+    DecryptedData::Identity {
+        title: decrypt_field(Field::Title, title.as_deref(), key, org_id),
+        first_name: decrypt_field(
+            Field::FirstName,
+            first_name.as_deref(),
+            key,
+            org_id,
+        ),
+        middle_name: decrypt_field(
+            Field::MiddleName,
+            middle_name.as_deref(),
+            key,
+            org_id,
+        ),
+        last_name: decrypt_field(
+            Field::LastName,
+            last_name.as_deref(),
+            key,
+            org_id,
+        ),
+        address1: decrypt_field(
+            Field::Address1,
+            address1.as_deref(),
+            key,
+            org_id,
+        ),
+        address2: decrypt_field(
+            Field::Address2,
+            address2.as_deref(),
+            key,
+            org_id,
+        ),
+        address3: decrypt_field(
+            Field::Address3,
+            address3.as_deref(),
+            key,
+            org_id,
+        ),
+        city: decrypt_field(Field::City, city.as_deref(), key, org_id),
+        state: decrypt_field(Field::State, state.as_deref(), key, org_id),
+        postal_code: decrypt_field(
+            Field::PostalCode,
+            postal_code.as_deref(),
+            key,
+            org_id,
+        ),
+        country: decrypt_field(
+            Field::Country,
+            country.as_deref(),
+            key,
+            org_id,
+        ),
+        phone: decrypt_field(Field::Phone, phone.as_deref(), key, org_id),
+        email: decrypt_field(Field::Email, email.as_deref(), key, org_id),
+        ssn: decrypt_field(Field::Ssn, ssn.as_deref(), key, org_id),
+        license_number: decrypt_field(
+            Field::License,
+            license_number.as_deref(),
+            key,
+            org_id,
+        ),
+        passport_number: decrypt_field(
+            Field::Passport,
+            passport_number.as_deref(),
+            key,
+            org_id,
+        ),
+        username: decrypt_field(
+            Field::Username,
+            username.as_deref(),
+            key,
+            org_id,
+        ),
+    }
 }
 
 fn parse_editor(contents: &str) -> (Option<String>, Option<String>) {
@@ -2815,6 +2752,7 @@ fn display_field(name: &str, field: Option<&str>, clipboard: bool) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::too_many_lines)]
 mod test {
     use super::*;
 

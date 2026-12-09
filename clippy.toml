@@ -1,0 +1,22 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+cognitive-complexity-threshold = 25
+too-many-arguments-threshold = 7
+too-many-lines-threshold = 100
+type-complexity-threshold = 250
+
+# Aligned with deny.toml [bans] skip list and transitive platform-specific crates
+allowed-duplicate-crates = [
+    "bitflags",
+    "base64",
+    "hashbrown",
+    "syn",
+    "rand",
+    "rand_core",
+    "rand_chacha",
+    "getrandom",
+    "cpufeatures",
+    "r-efi",
+    "windows-link",
+    "windows-sys",
+]

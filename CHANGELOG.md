@@ -2,13 +2,13 @@
 
 ## [1.15.0] - 2025-12-31
 
-## Added
+### Added
 
 * Added support for `rbw get --field=private_key` for ssh key entries (#291).
 * Added support for `rbw list --field=type` (Antoine Carnec, #283).
 * `rbw list --raw` and `rbw search --raw` now also include entry uris (#279).
 
-## Changed
+### Changed
 
 * `rbw search` no longer searches hidden fields (#303).
 * `ptrace` and core dumps are now also disabled on macos (Antoine Carnec,
@@ -16,7 +16,7 @@
 * Adjusted metadata to allow installation via `cargo binstall` (GideonBear, #275).
 * More accurate shell completion for the `--field` option (Tin Lai, #287).
 
-## Fixed
+### Fixed
 
 * `rbw list` and `rbw search` no longer trigger master password reprompt on
   entries with hidden fields (#303).
@@ -27,12 +27,12 @@
 
 ## [1.14.1] - 2025-09-01
 
-## Added
+### Added
 
 * Basic shell completion for powershell, elvish, nushell, and fig (#271,
   jasonxue)
 
-## Fixed
+### Fixed
 
 * TOTP entries with weak keys are supported again (#272, Maksim Karelov)
 * Master password reprompt is no longer triggered for unrelated entries.
@@ -43,7 +43,7 @@
 
 ## [1.14.0] - 2025-08-24
 
-## Added
+### Added
 
 * Steam Guard TOTP secrets are now supported. (#250, nikp123)
 * SSH Key vault entries are now supported. (#252, Peter Kaplan)
@@ -54,7 +54,7 @@
 * Added functionality to allow `rbw` to also act as an SSH agent by setting
   `SSH_AUTH_SOCK` appropriately. (#262, Peter Kaplan)
 
-## Changed
+### Changed
 
 * The `--clipboard` option now has a short alias of `-c`. (#258, Kedap)
 * Sped up `rbw list` and `rbw search` by only decrypting fields that will
@@ -62,14 +62,14 @@
 * `rbw search` now displays results in the same format as `rbw list`, for
   consistency and easier parsing.
 
-## Fixed
+### Fixed
 
 * We now automatically remove spaces from TOTP secrets, to handle different
   formatting or copy/pasting issues. (#247, foudil)
 * If we create a new directory (for cache, sockets, etc), we now always
   ensure that its permissions are set correctly.
 * `git-credential-rbw` now supports git's `credential.useHttpPath`. (#244,
-   FoxAmes)
+  FoxAmes)
 * `identity_url`, `ui_url`, and `notifications_url` are now set properly when
   configuring the `base_url` to be `https://api.bitwarden.eu`.
 * `rbw search` now also searches configured URIs in entries.
@@ -85,7 +85,7 @@
 
 ## [1.13.2] - 2025-01-06
 
-## Fixed
+### Fixed
 
 * Try another clipboard backend to try to fix cross platform issues. (Mag
   Mell, #226)
@@ -113,8 +113,10 @@
 * Fix `--clipboard` on Wayland (Maksim Karelov, #192)
 * Fix parsing vaults with entries that have non-null field types (Tin Lai, #212)
 * Fix lock timeout being reset when checking version (aeber, #216)
-* Update API request headers to pass new stricter validation on the official bitwarden.com server (Davide Laezza, #219)
-* Make it possible to start the rbw agent process from a graphical session and then access it over SSH (Wim de With, #221)
+* Update API request headers to pass new stricter validation on the official
+  bitwarden.com server (Davide Laezza, #219)
+* Make it possible to start the rbw agent process from a graphical session and
+  then access it over SSH (Wim de With, #221)
 
 ## [1.12.1] - 2024-07-28
 
@@ -144,7 +146,7 @@ local vault with the necessary new data.*
 
 * Updated the prelogin API endpoint to use the identity API instead of the
   base API, to correspond with upcoming changes to the official Bitwarden
-  server (see https://github.com/bitwarden/server/pull/4206)
+  server (see <https://github.com/bitwarden/server/pull/4206>)
 
 ## [1.11.0] - 2024-06-20
 
@@ -196,9 +198,11 @@ local vault with the necessary new data.*
 
 ### Fixed
 
-* Also create runtime directories when running with `--no-daemonize` (Wim de With, #155)
+* Also create runtime directories when running with `--no-daemonize` (Wim de
+  With, #155)
 * Fix builds on NetBSD (#105)
-* Fix logging in when the configured email address differs in case from the email address used when registering (#158)
+* Fix logging in when the configured email address differs in case from the
+  email address used when registering (#158)
 * Fix editing passwords inadvertently clearing custom field values (#142)
 
 ## [1.9.0] - 2024-01-01
@@ -210,9 +214,11 @@ local vault with the necessary new data.*
 
 ### Fixed
 
-* More consistent behavior from `rbw get --field`, and fix some panics (Jörg Thalheim, #131)
+* More consistent behavior from `rbw get --field`, and fix some panics (Jörg
+  Thalheim, #131)
 * Fix handling of pinentry EOF (Jörg Thalheim, #140)
-* Pass a user agent header to fix logging into the official bitwarden server (Maksim Karelov, #151)
+* Pass a user agent header to fix logging into the official bitwarden server
+  (Maksim Karelov, #151)
 * Support the official bitwarden.eu server (Edvin Åkerfeldt, #152)
 
 ## [1.8.3] - 2023-07-20
@@ -242,7 +248,7 @@ local vault with the necessary new data.*
 * `rbw get --clipboard` to copy the result to the clipboard instead of
   displaying it on stdout. (eatradish, #120)
 * Background syncing now additionally happens when the server notifies the
-  agent of password updates, instead of needing to wait for the 
+  agent of password updates, instead of needing to wait for the
   `sync_interval` timer. (Bernd Schoolman, #115)
 * New helper script `rbw-pinentry-keyring` which can be used as an alternate
   pinentry program (via `rbw config set pinentry rbw-pinentry-keyring`) to

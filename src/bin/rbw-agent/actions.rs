@@ -125,82 +125,36 @@ pub async fn login(
                     parallelism,
                     protected_key,
                 )) => {
-                    login_success(
-                        state.clone(),
+                    let result = LoginResult {
                         access_token,
                         refresh_token,
-                        kdf,
-                        iterations,
-                        memory,
-                        parallelism,
+                        kdf: rbw::actions::KdfConfig {
+                            kdf,
+                            iterations,
+                            memory,
+                            parallelism,
+                        },
                         protected_key,
-                        password,
-                        db,
-                        email,
-                    )
-                    .await?;
+                    };
+                    login_success(state.clone(), result, password, db, email)
+                        .await?;
                     break 'attempts;
                 }
                 Err(rbw::error::Error::TwoFactorRequired {
                     providers,
                     sso_email_2fa_session_token,
                 }) => {
-                    let supported_types = vec![
-                        rbw::api::TwoFactorProviderType::Authenticator,
-                        rbw::api::TwoFactorProviderType::Yubikey,
-                        rbw::api::TwoFactorProviderType::Email,
-                    ];
-
-                    for provider in supported_types {
-                        if providers.contains(&provider) {
-                            if provider
-                                == rbw::api::TwoFactorProviderType::Email
-                            {
-                                if let Some(sso_email_2fa_session_token) =
-                                    sso_email_2fa_session_token
-                                {
-                                    rbw::actions::send_two_factor_email(
-                                        &email,
-                                        &sso_email_2fa_session_token,
-                                    )
-                                    .await?;
-                                }
-                            }
-                            let (
-                                access_token,
-                                refresh_token,
-                                kdf,
-                                iterations,
-                                memory,
-                                parallelism,
-                                protected_key,
-                            ) = two_factor(
-                                environment,
-                                &email,
-                                password.clone(),
-                                provider,
-                            )
-                            .await?;
-                            login_success(
-                                state.clone(),
-                                access_token,
-                                refresh_token,
-                                kdf,
-                                iterations,
-                                memory,
-                                parallelism,
-                                protected_key,
-                                password,
-                                db,
-                                email,
-                            )
-                            .await?;
-                            break 'attempts;
-                        }
-                    }
-                    return Err(anyhow::anyhow!(
-                        "unsupported two factor methods: {providers:?}"
-                    ));
+                    let result = login_two_factor(
+                        environment,
+                        &email,
+                        password.clone(),
+                        &providers,
+                        sso_email_2fa_session_token.as_deref(),
+                    )
+                    .await?;
+                    login_success(state.clone(), result, password, db, email)
+                        .await?;
+                    break 'attempts;
                 }
                 Err(rbw::error::Error::IncorrectPassword { message }) => {
                     if i == 3 {
@@ -316,26 +270,74 @@ async fn two_factor(
     unreachable!()
 }
 
-async fn login_success(
-    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+struct LoginResult {
     access_token: String,
     refresh_token: String,
-    kdf: rbw::api::KdfType,
-    iterations: u32,
-    memory: Option<u32>,
-    parallelism: Option<u32>,
+    kdf: rbw::actions::KdfConfig,
     protected_key: String,
+}
+
+async fn login_two_factor(
+    environment: &rbw::protocol::Environment,
+    email: &str,
+    password: rbw::locked::Password,
+    providers: &[rbw::api::TwoFactorProviderType],
+    sso_email_2fa_session_token: Option<&str>,
+) -> anyhow::Result<LoginResult> {
+    let supported_types = [
+        rbw::api::TwoFactorProviderType::Authenticator,
+        rbw::api::TwoFactorProviderType::Yubikey,
+        rbw::api::TwoFactorProviderType::Email,
+    ];
+
+    for provider in supported_types {
+        if providers.contains(&provider) {
+            if provider == rbw::api::TwoFactorProviderType::Email {
+                if let Some(token) = sso_email_2fa_session_token {
+                    rbw::actions::send_two_factor_email(email, token).await?;
+                }
+            }
+            let (
+                access_token,
+                refresh_token,
+                kdf,
+                iterations,
+                memory,
+                parallelism,
+                protected_key,
+            ) = two_factor(environment, email, password, provider).await?;
+            return Ok(LoginResult {
+                access_token,
+                refresh_token,
+                kdf: rbw::actions::KdfConfig {
+                    kdf,
+                    iterations,
+                    memory,
+                    parallelism,
+                },
+                protected_key,
+            });
+        }
+    }
+    Err(anyhow::anyhow!(
+        "unsupported two factor methods: {providers:?}"
+    ))
+}
+
+async fn login_success(
+    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    result: LoginResult,
     password: rbw::locked::Password,
     mut db: rbw::db::Db,
     email: String,
 ) -> anyhow::Result<()> {
-    db.access_token = Some(access_token.clone());
-    db.refresh_token = Some(refresh_token.clone());
-    db.kdf = Some(kdf);
-    db.iterations = Some(iterations);
-    db.memory = memory;
-    db.parallelism = parallelism;
-    db.protected_key = Some(protected_key.clone());
+    db.access_token = Some(result.access_token);
+    db.refresh_token = Some(result.refresh_token);
+    db.kdf = Some(result.kdf.kdf);
+    db.iterations = Some(result.kdf.iterations);
+    db.memory = result.kdf.memory;
+    db.parallelism = result.kdf.parallelism;
+    db.protected_key = Some(result.protected_key);
     save_db(&db).await?;
 
     sync(None, state.clone()).await?;
@@ -350,11 +352,8 @@ async fn login_success(
     let res = rbw::actions::unlock(
         &email,
         &password,
-        kdf,
-        iterations,
-        memory,
-        parallelism,
-        &protected_key,
+        result.kdf,
+        db.protected_key.as_deref().unwrap_or_default(),
         &protected_private_key,
         &db.protected_org_keys,
     );
@@ -429,10 +428,12 @@ async fn unlock_state(
             match rbw::actions::unlock(
                 &email,
                 &password,
-                kdf,
-                iterations,
-                memory,
-                parallelism,
+                rbw::actions::KdfConfig {
+                    kdf,
+                    iterations,
+                    memory,
+                    parallelism,
+                },
                 &protected_key,
                 &protected_private_key,
                 &db.protected_org_keys,
@@ -555,6 +556,77 @@ pub async fn sync(
     Ok(())
 }
 
+async fn reprompt_master_password(
+    environment: &rbw::protocol::Environment,
+) -> anyhow::Result<()> {
+    let db = load_db().await?;
+
+    let Some(kdf) = db.kdf else {
+        return Err(anyhow::anyhow!("failed to find kdf type in db"));
+    };
+    let Some(iterations) = db.iterations else {
+        return Err(anyhow::anyhow!(
+            "failed to find number of iterations in db"
+        ));
+    };
+    let Some(protected_key) = db.protected_key else {
+        return Err(anyhow::anyhow!("failed to find protected key in db"));
+    };
+    let Some(protected_private_key) = db.protected_private_key else {
+        return Err(anyhow::anyhow!(
+            "failed to find protected private key in db"
+        ));
+    };
+
+    let email = config_email().await?;
+    let mut err_msg = None;
+    for i in 1_u8..=3 {
+        let err = if i > 1 {
+            // this unwrap is safe because we only ever continue the loop
+            // if we have set err_msg
+            Some(format!("{} (attempt {}/3)", err_msg.unwrap(), i))
+        } else {
+            None
+        };
+        let password = rbw::pinentry::getpin(
+            &config_pinentry().await?,
+            "Master Password",
+            "Accessing this entry requires the master password",
+            err.as_deref(),
+            environment,
+            true,
+        )
+        .await
+        .context("failed to read password from pinentry")?;
+        match rbw::actions::unlock(
+            &email,
+            &password,
+            rbw::actions::KdfConfig {
+                kdf,
+                iterations,
+                memory: db.memory,
+                parallelism: db.parallelism,
+            },
+            &protected_key,
+            &protected_private_key,
+            &db.protected_org_keys,
+        ) {
+            Ok(_) => break,
+            Err(rbw::error::Error::IncorrectPassword { message }) => {
+                if i == 3 {
+                    return Err(rbw::error::Error::IncorrectPassword {
+                        message,
+                    })
+                    .context("failed to unlock database");
+                }
+                err_msg = Some(message);
+            }
+            Err(e) => return Err(e).context("failed to unlock database"),
+        }
+    }
+    Ok(())
+}
+
 async fn decrypt_cipher(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     environment: &rbw::protocol::Environment,
@@ -592,79 +664,7 @@ async fn decrypt_cipher(
         .master_password_reprompt
         .contains(&master_password_reprompt)
     {
-        let db = load_db().await?;
-
-        let Some(kdf) = db.kdf else {
-            return Err(anyhow::anyhow!("failed to find kdf type in db"));
-        };
-
-        let Some(iterations) = db.iterations else {
-            return Err(anyhow::anyhow!(
-                "failed to find number of iterations in db"
-            ));
-        };
-
-        let memory = db.memory;
-        let parallelism = db.parallelism;
-
-        let Some(protected_key) = db.protected_key else {
-            return Err(anyhow::anyhow!(
-                "failed to find protected key in db"
-            ));
-        };
-        let Some(protected_private_key) = db.protected_private_key else {
-            return Err(anyhow::anyhow!(
-                "failed to find protected private key in db"
-            ));
-        };
-
-        let email = config_email().await?;
-
-        let mut err_msg = None;
-        for i in 1_u8..=3 {
-            let err = if i > 1 {
-                // this unwrap is safe because we only ever continue the loop
-                // if we have set err_msg
-                Some(format!("{} (attempt {}/3)", err_msg.unwrap(), i))
-            } else {
-                None
-            };
-            let password = rbw::pinentry::getpin(
-                &config_pinentry().await?,
-                "Master Password",
-                "Accessing this entry requires the master password",
-                err.as_deref(),
-                environment,
-                true,
-            )
-            .await
-            .context("failed to read password from pinentry")?;
-            match rbw::actions::unlock(
-                &email,
-                &password,
-                kdf,
-                iterations,
-                memory,
-                parallelism,
-                &protected_key,
-                &protected_private_key,
-                &db.protected_org_keys,
-            ) {
-                Ok(_) => {
-                    break;
-                }
-                Err(rbw::error::Error::IncorrectPassword { message }) => {
-                    if i == 3 {
-                        return Err(rbw::error::Error::IncorrectPassword {
-                            message,
-                        })
-                        .context("failed to unlock database");
-                    }
-                    err_msg = Some(message);
-                }
-                Err(e) => return Err(e).context("failed to unlock database"),
-            }
-        }
+        reprompt_master_password(environment).await?;
     }
 
     let cipherstring = rbw::cipherstring::CipherString::new(cipherstring)

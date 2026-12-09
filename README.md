@@ -36,8 +36,7 @@ will always build from the latest master commit.
 testing (forky). You can install it using `sudo apt install rbw`.
 
 Alternatively, you can download a Debian package from
-[https://git.tozt.net/rbw/releases/deb/
-](https://git.tozt.net/rbw/releases/deb/). The packages are signed by
+[https://git.tozt.net/rbw/releases/deb/](https://git.tozt.net/rbw/releases/deb/). The packages are signed by
 [`minisign`](https://github.com/jedisct1/minisign), and can be verified using
 the public key `RWTM0AZ5RpROOfAIWx1HvYQ6pw1+FKwN6526UFTKNImP/Hz3ynCFst3r`.
 
@@ -50,7 +49,9 @@ You can install it using `sudo dnf install rbw`.
 
 ### Homebrew
 
-`rbw` is available in the [Homebrew repository](https://formulae.brew.sh/formula/rbw). You can install it via `brew install rbw`.
+`rbw` is available in the
+[Homebrew repository](https://formulae.brew.sh/formula/rbw). You can install it
+via `brew install rbw`.
 
 ### Nix
 
@@ -60,7 +61,9 @@ it out via `nix-shell -p rbw`.
 
 ### Alpine
 
-`rbw` is available in the [community repository](https://pkgs.alpinelinux.org/packages?name=rbw). You can install it with `apk add rbw`.
+`rbw` is available in the
+[community repository](https://pkgs.alpinelinux.org/packages?name=rbw). You can
+install it with `apk add rbw`.
 
 ### Other
 
@@ -135,8 +138,8 @@ official server has a tendency to detect command line traffic as bot traffic
 (see [this issue](https://github.com/bitwarden/cli/issues/383) for details). In
 order to use `rbw` with the official Bitwarden server, you will need to first
 run `rbw register` to register each device using `rbw` with the Bitwarden
-server. This will prompt you for your personal API key which you can find using
-the instructions [here](https://bitwarden.com/help/article/personal-api-key/).
+server. This will prompt you for your personal API key which you can find
+using [the Bitwarden personal API key instructions](https://bitwarden.com/help/article/personal-api-key/).
 
 ### SSH Agent
 
@@ -159,7 +162,7 @@ If you're using a profile, the socket will be located at
 
 * Email
 * Authenticator App
-* Yubico OTP security key (https://support.yubico.com/hc/en-us/articles/360013712639-Testing-Yubico-OTP)
+* Yubico OTP security key (<https://support.yubico.com/hc/en-us/articles/360013712639-Testing-Yubico-OTP>)
 
 WebAuthn / Passkey and Duo security are unsupported 2FA mechanisms.
 

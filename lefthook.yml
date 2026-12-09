@@ -1,0 +1,14 @@
+pre-commit:
+  parallel: true
+  commands:
+    fmt-check:
+      run: if [ -n "${RBW_DEVSHELL:-}" ]; then just fmt-check; else nix develop --command just fmt-check; fi
+    lint:
+      run: if [ -n "${RBW_DEVSHELL:-}" ]; then just lint; else nix develop --command just lint; fi
+
+pre-push:
+  commands:
+    check-offline:
+      run: if [ -n "${RBW_DEVSHELL:-}" ]; then just check-offline; else nix develop --command just check-offline; fi
+    deny-advisories:
+      run: if [ -n "${RBW_DEVSHELL:-}" ]; then just deny-advisories; else nix develop --command just deny-advisories; fi
