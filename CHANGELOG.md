@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+* `rbw add` and `rbw generate` now generate a per-item symmetric encryption
+  `key` for newly created entries (#27).
+* Added `rbw migrate keys [--dry-run]` to migrate existing entries without a
+  per-item `key` to use per-item encryption keys (#27).
+
 ### Changed
 
 * Replaced unmaintained `humantime` dependency with a standard-library UTC

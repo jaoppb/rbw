@@ -223,6 +223,12 @@ enum Opt {
         find_args: FindArgs,
     },
 
+    #[command(about = "Run vault migration commands")]
+    Migrate {
+        #[command(subcommand)]
+        migrate: Migrate,
+    },
+
     #[command(about = "Lock the password database")]
     Lock,
 
@@ -259,6 +265,9 @@ impl Opt {
             Self::Edit { .. } => "edit".to_string(),
             Self::Remove { .. } => "remove".to_string(),
             Self::History { .. } => "history".to_string(),
+            Self::Migrate { migrate } => {
+                format!("migrate {}", migrate.subcommand_name())
+            }
             Self::Lock => "lock".to_string(),
             Self::Purge => "purge".to_string(),
             Self::StopAgent => "stop-agent".to_string(),
@@ -302,6 +311,29 @@ impl Config {
             Self::Show => "show",
             Self::Set { .. } => "set",
             Self::Unset { .. } => "unset",
+        }
+        .to_string()
+    }
+}
+
+#[derive(Debug, clap::Parser)]
+enum Migrate {
+    #[command(
+        about = "Migrate entries without per-item keys to use per-item keys"
+    )]
+    Keys {
+        #[arg(
+            long,
+            help = "Show entries that would be migrated without modifying them"
+        )]
+        dry_run: bool,
+    },
+}
+
+impl Migrate {
+    fn subcommand_name(&self) -> String {
+        match self {
+            Self::Keys { .. } => "keys",
         }
         .to_string()
     }
@@ -459,6 +491,12 @@ fn run_find_action(
     )
 }
 
+fn run_migrate(migrate: &Migrate) -> anyhow::Result<()> {
+    match migrate {
+        Migrate::Keys { dry_run } => commands::migrate_keys(*dry_run),
+    }
+}
+
 fn run(opt: Opt) -> anyhow::Result<()> {
     match opt {
         Opt::Config { config } => match config {
@@ -551,6 +589,7 @@ fn run(opt: Opt) -> anyhow::Result<()> {
         Opt::History { find_args } => {
             run_find_action(find_args, commands::history)
         }
+        Opt::Migrate { migrate } => run_migrate(&migrate),
         Opt::Lock => commands::lock(),
         Opt::Purge => commands::purge(),
         Opt::StopAgent => commands::stop_agent(),

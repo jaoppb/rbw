@@ -130,6 +130,44 @@ pub fn encrypt(
     }
 }
 
+pub fn generate_key(org_id: Option<&str>) -> anyhow::Result<String> {
+    let mut sock = connect()?;
+    sock.send(&rbw::protocol::Request::new(
+        get_environment(),
+        rbw::protocol::Action::GenerateKey {
+            org_id: org_id.map(std::string::ToString::to_string),
+        },
+    ))?;
+
+    let res = sock.recv()?;
+    match res {
+        rbw::protocol::Response::GenerateKey { key } => Ok(key),
+        rbw::protocol::Response::Error { error } => {
+            Err(anyhow::anyhow!("failed to generate key: {error}"))
+        }
+        _ => Err(anyhow::anyhow!("unexpected message: {res:?}")),
+    }
+}
+
+pub fn rekey_entry(entry: &rbw::db::Entry) -> anyhow::Result<rbw::db::Entry> {
+    let mut sock = connect()?;
+    sock.send(&rbw::protocol::Request::new(
+        get_environment(),
+        rbw::protocol::Action::RekeyEntry {
+            entry: entry.clone(),
+        },
+    ))?;
+
+    let res = sock.recv()?;
+    match res {
+        rbw::protocol::Response::RekeyEntry { entry } => Ok(entry),
+        rbw::protocol::Response::Error { error } => {
+            Err(anyhow::anyhow!("failed to rekey entry: {error}"))
+        }
+        _ => Err(anyhow::anyhow!("unexpected message: {res:?}")),
+    }
+}
+
 pub fn clipboard_store(text: &str) -> anyhow::Result<()> {
     simple_action(rbw::protocol::Action::ClipboardStore {
         text: text.to_string(),

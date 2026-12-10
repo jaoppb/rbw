@@ -177,6 +177,19 @@ async fn handle_request(
             .await?;
             true
         }
+        rbw::protocol::Action::GenerateKey { org_id } => {
+            crate::actions::generate_key(
+                sock,
+                state.clone(),
+                org_id.as_deref(),
+            )
+            .await?;
+            true
+        }
+        rbw::protocol::Action::RekeyEntry { entry } => {
+            crate::actions::rekey_entry(sock, state.clone(), entry).await?;
+            true
+        }
         rbw::protocol::Action::ClipboardStore { text } => {
             crate::actions::clipboard_store(sock, state.clone(), text)
                 .await?;
