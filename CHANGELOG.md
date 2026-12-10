@@ -11,6 +11,10 @@
 
 ### Fixed
 
+* `rbw list`, `rbw get`, `rbw search`, `rbw code`, `rbw edit`, and
+  `rbw history` now warn and skip undecryptable vault entries (or fall back
+  on undecryptable folders and custom fields) instead of aborting the entire
+  command (#26).
 * `rbw edit` now encrypts updated fields using the item's per-entry `key` and
   preserves `key` in `PUT /ciphers/{id}` requests (#3).
 

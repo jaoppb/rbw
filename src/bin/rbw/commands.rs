@@ -1315,11 +1315,11 @@ pub fn list(fields: &[String], raw: bool) -> anyhow::Result<()> {
     unlock()?;
 
     let db = load_db()?;
-    let mut entries: Vec<DecryptedListCipher> = db
-        .entries
-        .iter()
-        .map(|entry| decrypt_list_cipher(entry, &fields))
-        .collect::<anyhow::Result<_>>()?;
+    let mut entries = decrypt_list_ciphers_with(
+        &db.entries,
+        &fields,
+        crate::actions::decrypt,
+    );
     entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
 
     print_entry_list(&entries, &fields, raw)?;
@@ -1458,17 +1458,12 @@ pub fn search(
 
     let db = load_db()?;
 
-    let mut entries: Vec<DecryptedListCipher> = db
-        .entries
-        .iter()
-        .map(decrypt_search_cipher)
-        .filter(|entry| {
-            entry
-                .as_ref()
-                .map_or(true, |entry| entry.search_match(term, folder))
-        })
-        .map(|entry| entry.map(std::convert::Into::into))
-        .collect::<Result<_, anyhow::Error>>()?;
+    let mut entries = search_entries_with(
+        &db.entries,
+        term,
+        folder,
+        crate::actions::decrypt,
+    );
     entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
 
     print_entry_list(&entries, &fields, raw)?;
@@ -1943,14 +1938,8 @@ fn find_entry(
         needle = Needle::Name(s);
     }
 
-    let ciphers: Vec<(rbw::db::Entry, DecryptedSearchCipher)> = db
-        .entries
-        .iter()
-        .map(|entry| {
-            decrypt_search_cipher(entry)
-                .map(|decrypted| (entry.clone(), decrypted))
-        })
-        .collect::<anyhow::Result<_>>()?;
+    let ciphers =
+        collect_search_ciphers_with(&db.entries, crate::actions::decrypt);
     let (entry, _) =
         find_entry_raw(&ciphers, &needle, username, folder, ignore_case)?;
     let decrypted_entry = decrypt_cipher(&entry)?;
@@ -2028,9 +2017,28 @@ fn decrypt_field(
     entry_key: Option<&str>,
     org_id: Option<&str>,
 ) -> Option<String> {
+    decrypt_field_with(
+        name,
+        field,
+        entry_key,
+        org_id,
+        crate::actions::decrypt,
+    )
+}
+
+fn decrypt_field_with<F>(
+    name: Field,
+    field: Option<&str>,
+    entry_key: Option<&str>,
+    org_id: Option<&str>,
+    decrypt: F,
+) -> Option<String>
+where
+    F: Fn(&str, Option<&str>, Option<&str>) -> anyhow::Result<String>,
+{
     let field = field
         .as_ref()
-        .map(|field| crate::actions::decrypt(field, entry_key, org_id))
+        .map(|field| decrypt(field, entry_key, org_id))
         .transpose();
     match field {
         Ok(field) => field,
@@ -2041,27 +2049,104 @@ fn decrypt_field(
     }
 }
 
-fn decrypt_list_cipher(
+fn decrypt_optional_field_with<F>(
+    label: &str,
+    field: Option<&str>,
+    entry_key: Option<&str>,
+    org_id: Option<&str>,
+    decrypt: F,
+) -> Option<String>
+where
+    F: Fn(&str, Option<&str>, Option<&str>) -> anyhow::Result<String>,
+{
+    field.and_then(|value| match decrypt(value, entry_key, org_id) {
+        Ok(decrypted) => Some(decrypted),
+        Err(e) => {
+            log::warn!("failed to decrypt {label}: {e}");
+            None
+        }
+    })
+}
+
+fn decrypt_list_ciphers_with<F>(
+    entries: &[rbw::db::Entry],
+    fields: &[ListField],
+    decrypt: F,
+) -> Vec<DecryptedListCipher>
+where
+    F: Fn(&str, Option<&str>, Option<&str>) -> anyhow::Result<String>,
+{
+    entries
+        .iter()
+        .filter_map(|entry| decrypt_list_cipher_with(entry, fields, &decrypt))
+        .collect()
+}
+
+fn search_entries_with<F>(
+    entries: &[rbw::db::Entry],
+    term: &str,
+    folder: Option<&str>,
+    decrypt: F,
+) -> Vec<DecryptedListCipher>
+where
+    F: Fn(&str, Option<&str>, Option<&str>) -> anyhow::Result<String>,
+{
+    entries
+        .iter()
+        .filter_map(|entry| decrypt_search_cipher_with(entry, &decrypt))
+        .filter(|entry| entry.search_match(term, folder))
+        .map(std::convert::Into::into)
+        .collect()
+}
+
+fn collect_search_ciphers_with<F>(
+    entries: &[rbw::db::Entry],
+    decrypt: F,
+) -> Vec<(rbw::db::Entry, DecryptedSearchCipher)>
+where
+    F: Fn(&str, Option<&str>, Option<&str>) -> anyhow::Result<String>,
+{
+    entries
+        .iter()
+        .filter_map(|entry| {
+            decrypt_search_cipher_with(entry, &decrypt)
+                .map(|decrypted| (entry.clone(), decrypted))
+        })
+        .collect()
+}
+
+fn decrypt_list_cipher_with<F>(
     entry: &rbw::db::Entry,
     fields: &[ListField],
-) -> anyhow::Result<DecryptedListCipher> {
+    decrypt: F,
+) -> Option<DecryptedListCipher>
+where
+    F: Fn(&str, Option<&str>, Option<&str>) -> anyhow::Result<String>,
+{
     let id = entry.id.clone();
     let name = if fields.contains(&ListField::Name) {
-        Some(crate::actions::decrypt(
+        match decrypt(
             &entry.name,
             entry.key.as_deref(),
             entry.org_id.as_deref(),
-        )?)
+        ) {
+            Ok(name) => Some(name),
+            Err(e) => {
+                log::warn!("skipping undecryptable entry {}: {e}", entry.id);
+                return None;
+            }
+        }
     } else {
         None
     };
     let user = if fields.contains(&ListField::User) {
         match &entry.data {
-            rbw::db::EntryData::Login { username, .. } => decrypt_field(
+            rbw::db::EntryData::Login { username, .. } => decrypt_field_with(
                 Field::Username,
                 username.as_deref(),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                &decrypt,
             ),
             _ => None,
         }
@@ -2071,11 +2156,13 @@ fn decrypt_list_cipher(
     let folder = if fields.contains(&ListField::Folder) {
         // folder name should always be decrypted with the local key because
         // folders are local to a specific user's vault, not the organization
-        entry
-            .folder
-            .as_ref()
-            .map(|folder| crate::actions::decrypt(folder, None, None))
-            .transpose()?
+        decrypt_optional_field_with(
+            "folder name",
+            entry.folder.as_deref(),
+            None,
+            None,
+            &decrypt,
+        )
     } else {
         None
     };
@@ -2084,11 +2171,12 @@ fn decrypt_list_cipher(
             rbw::db::EntryData::Login { uris, .. } => Some(
                 uris.iter()
                     .filter_map(|s| {
-                        decrypt_field(
+                        decrypt_field_with(
                             Field::Uris,
                             Some(&s.uri),
                             entry.key.as_deref(),
                             entry.org_id.as_deref(),
+                            &decrypt,
                         )
                     })
                     .collect(),
@@ -2109,7 +2197,7 @@ fn decrypt_list_cipher(
         })
         .map(str::to_string);
 
-    Ok(DecryptedListCipher {
+    Some(DecryptedListCipher {
         id,
         name,
         user,
@@ -2119,50 +2207,60 @@ fn decrypt_list_cipher(
     })
 }
 
-fn decrypt_search_cipher(
+fn decrypt_search_cipher_with<F>(
     entry: &rbw::db::Entry,
-) -> anyhow::Result<DecryptedSearchCipher> {
+    decrypt: F,
+) -> Option<DecryptedSearchCipher>
+where
+    F: Fn(&str, Option<&str>, Option<&str>) -> anyhow::Result<String>,
+{
     let id = entry.id.clone();
-    let name = crate::actions::decrypt(
+    let name = match decrypt(
         &entry.name,
         entry.key.as_deref(),
         entry.org_id.as_deref(),
-    )?;
+    ) {
+        Ok(name) => name,
+        Err(e) => {
+            log::warn!("skipping undecryptable entry {}: {e}", entry.id);
+            return None;
+        }
+    };
     let user = match &entry.data {
-        rbw::db::EntryData::Login { username, .. } => decrypt_field(
+        rbw::db::EntryData::Login { username, .. } => decrypt_field_with(
             Field::Username,
             username.as_deref(),
             entry.key.as_deref(),
             entry.org_id.as_deref(),
+            &decrypt,
         ),
         _ => None,
     };
     // folder name should always be decrypted with the local key because
     // folders are local to a specific user's vault, not the organization
-    let folder = entry
-        .folder
-        .as_ref()
-        .map(|folder| crate::actions::decrypt(folder, None, None))
-        .transpose()?;
-    let notes = entry
-        .notes
-        .as_ref()
-        .map(|notes| {
-            crate::actions::decrypt(
-                notes,
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            )
-        })
-        .transpose();
+    let folder = decrypt_optional_field_with(
+        "folder name",
+        entry.folder.as_deref(),
+        None,
+        None,
+        &decrypt,
+    );
+    let notes = decrypt_optional_field_with(
+        "notes",
+        entry.notes.as_deref(),
+        entry.key.as_deref(),
+        entry.org_id.as_deref(),
+        &decrypt,
+    );
     let uris = if let rbw::db::EntryData::Login { uris, .. } = &entry.data {
         uris.iter()
             .filter_map(|s| {
-                decrypt_field(
+                decrypt_field_with(
                     Field::Uris,
                     Some(&s.uri),
                     entry.key.as_deref(),
                     entry.org_id.as_deref(),
+                    &decrypt,
                 )
                 .map(|uri| (uri, s.match_type))
             })
@@ -2177,24 +2275,19 @@ fn decrypt_search_cipher(
             if field.ty == Some(rbw::api::FieldType::Hidden) {
                 None
             } else {
-                field.value.as_ref()
+                field.value.as_deref()
             }
         })
-        .map(|value| {
-            crate::actions::decrypt(
-                value,
+        .filter_map(|value| {
+            decrypt_optional_field_with(
+                "field",
+                Some(value),
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
+                &decrypt,
             )
         })
-        .collect::<anyhow::Result<_>>()?;
-    let notes = match notes {
-        Ok(notes) => notes,
-        Err(e) => {
-            log::warn!("failed to decrypt notes: {e}");
-            None
-        }
-    };
+        .collect();
     let entry_type = (match &entry.data {
         rbw::db::EntryData::Login { .. } => "Login",
         rbw::db::EntryData::Identity { .. } => "Identity",
@@ -2204,7 +2297,7 @@ fn decrypt_search_cipher(
     })
     .to_string();
 
-    Ok(DecryptedSearchCipher {
+    Some(DecryptedSearchCipher {
         id,
         entry_type,
         folder,
@@ -4184,5 +4277,119 @@ mod test {
                 notes: None,
             },
         )
+    }
+
+    fn mock_decrypt(
+        value: &str,
+        _entry_key: Option<&str>,
+        _org_id: Option<&str>,
+    ) -> anyhow::Result<String> {
+        value.strip_prefix("ok:").map_or_else(
+            || Err(anyhow::anyhow!("failed to decrypt: {value}")),
+            |plain| Ok(plain.to_string()),
+        )
+    }
+
+    fn make_raw_entry(
+        id: &str,
+        name: &str,
+        folder: Option<&str>,
+        fields: Vec<(&str, Option<&str>)>,
+    ) -> rbw::db::Entry {
+        rbw::db::Entry {
+            id: id.to_string(),
+            org_id: None,
+            folder: folder.map(str::to_string),
+            folder_id: None,
+            name: name.to_string(),
+            data: rbw::db::EntryData::Login {
+                username: Some("ok:alice".to_string()),
+                password: None,
+                uris: vec![],
+                totp: None,
+            },
+            fields: fields
+                .into_iter()
+                .map(|(n, v)| rbw::db::Field {
+                    name: Some(n.to_string()),
+                    value: v.map(str::to_string),
+                    ty: Some(rbw::api::FieldType::Text),
+                    linked_id: None,
+                })
+                .collect(),
+            notes: None,
+            history: vec![],
+            key: None,
+            master_password_reprompt: rbw::api::CipherRepromptType::None,
+        }
+    }
+
+    #[test]
+    fn test_list_skips_undecryptable_entry_and_falls_back_on_folder() {
+        let entries = vec![
+            make_raw_entry("id-1", "ok:first", Some("ok:work"), vec![]),
+            make_raw_entry("id-2", "bad:broken", Some("ok:work"), vec![]),
+            make_raw_entry("id-3", "ok:third", Some("bad:folder"), vec![]),
+        ];
+
+        let listed = decrypt_list_ciphers_with(
+            &entries,
+            &[ListField::Id, ListField::Name, ListField::Folder],
+            mock_decrypt,
+        );
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, "id-1");
+        assert_eq!(listed[0].name.as_deref(), Some("first"));
+        assert_eq!(listed[0].folder.as_deref(), Some("work"));
+        assert_eq!(listed[1].id, "id-3");
+        assert_eq!(listed[1].name.as_deref(), Some("third"));
+        assert_eq!(listed[1].folder, None);
+
+        let ids_only = decrypt_list_ciphers_with(
+            &entries,
+            &[ListField::Id],
+            mock_decrypt,
+        );
+        assert_eq!(ids_only.len(), 3);
+    }
+
+    #[test]
+    fn test_search_and_find_skip_undecryptable_entries_and_fields() {
+        let entries = vec![
+            make_raw_entry("id-1", "ok:alpha", Some("ok:work"), vec![]),
+            make_raw_entry("id-2", "bad:broken", Some("ok:work"), vec![]),
+            make_raw_entry(
+                "id-3",
+                "ok:gamma",
+                Some("bad:folder"),
+                vec![
+                    ("ok:bad_field", Some("bad:secret")),
+                    ("ok:good_field", Some("ok:needle")),
+                ],
+            ),
+        ];
+
+        let search_ciphers =
+            collect_search_ciphers_with(&entries, mock_decrypt);
+        assert_eq!(search_ciphers.len(), 2);
+        assert_eq!(search_ciphers[0].0.id, "id-1");
+        assert_eq!(search_ciphers[1].0.id, "id-3");
+        assert_eq!(search_ciphers[1].1.folder, None);
+        assert_eq!(search_ciphers[1].1.fields, vec!["needle".to_string()]);
+
+        let found = find_entry_raw(
+            &search_ciphers,
+            &parse_needle("alpha").unwrap(),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(found.0.id, "id-1");
+
+        let matched =
+            search_entries_with(&entries, "needle", None, mock_decrypt);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id, "id-3");
     }
 }
