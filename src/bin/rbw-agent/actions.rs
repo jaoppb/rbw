@@ -627,6 +627,25 @@ async fn reprompt_master_password(
     Ok(())
 }
 
+fn unwrap_entry_key(
+    keys: &rbw::locked::Keys,
+    entry_key: Option<&str>,
+) -> anyhow::Result<Option<rbw::locked::Keys>> {
+    entry_key
+        .map(|entry_key| {
+            let key_cipherstring = rbw::cipherstring::CipherString::new(
+                entry_key,
+            )
+            .context("failed to parse individual item encryption key")?;
+            Ok(rbw::locked::Keys::new(
+                key_cipherstring.decrypt_locked_symmetric(keys).context(
+                    "failed to decrypt individual item encryption key",
+                )?,
+            ))
+        })
+        .transpose()
+}
+
 async fn decrypt_cipher(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     environment: &rbw::protocol::Environment,
@@ -644,18 +663,7 @@ async fn decrypt_cipher(
             "failed to find decryption keys in in-memory state"
         ));
     };
-    let entry_key = if let Some(entry_key) = entry_key {
-        let key_cipherstring =
-            rbw::cipherstring::CipherString::new(entry_key)
-                .context("failed to parse individual item encryption key")?;
-        Some(rbw::locked::Keys::new(
-            key_cipherstring.decrypt_locked_symmetric(keys).context(
-                "failed to decrypt individual item encryption key",
-            )?,
-        ))
-    } else {
-        None
-    };
+    let entry_key = unwrap_entry_key(keys, entry_key)?;
 
     let mut sha256 = sha2::Sha256::new();
     sha256.update(cipherstring);
@@ -699,6 +707,7 @@ pub async fn encrypt(
     sock: &mut crate::sock::Sock,
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
     plaintext: &str,
+    entry_key: Option<&str>,
     org_id: Option<&str>,
 ) -> anyhow::Result<()> {
     let state = state.lock().await;
@@ -707,8 +716,9 @@ pub async fn encrypt(
             "failed to find encryption keys in in-memory state"
         ));
     };
+    let entry_key = unwrap_entry_key(keys, entry_key)?;
     let cipherstring = rbw::cipherstring::CipherString::encrypt_symmetric(
-        keys,
+        entry_key.as_ref().unwrap_or(keys),
         plaintext.as_bytes(),
     )
     .context("failed to encrypt plaintext secret")?;
@@ -956,4 +966,63 @@ pub async fn find_ssh_private_key(
     }
 
     Err(anyhow::anyhow!("No matching private key found"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unwrap_entry_key;
+
+    fn make_keys(seed: u8) -> rbw::locked::Keys {
+        let mut vec = rbw::locked::Vec::new();
+        vec.extend(std::iter::repeat_n(seed, 64));
+        rbw::locked::Keys::new(vec)
+    }
+
+    #[test]
+    fn test_encrypt_with_entry_key_round_trips() {
+        let user_keys = make_keys(0x11);
+        let item_keys = make_keys(0x22);
+        let mut item_key_bytes = Vec::with_capacity(64);
+        item_key_bytes.extend_from_slice(item_keys.enc_key());
+        item_key_bytes.extend_from_slice(item_keys.mac_key());
+
+        let enc_item_key =
+            rbw::cipherstring::CipherString::encrypt_symmetric(
+                &user_keys,
+                &item_key_bytes,
+            )
+            .unwrap()
+            .to_string();
+
+        let unwrapped =
+            unwrap_entry_key(&user_keys, Some(&enc_item_key)).unwrap();
+        let enc_secret = rbw::cipherstring::CipherString::encrypt_symmetric(
+            unwrapped.as_ref().unwrap_or(&user_keys),
+            b"new-password",
+        )
+        .unwrap();
+
+        let decrypted = enc_secret
+            .decrypt_symmetric(&user_keys, unwrapped.as_ref())
+            .unwrap();
+        assert_eq!(decrypted, b"new-password");
+        assert!(enc_secret.decrypt_symmetric(&user_keys, None).is_err());
+    }
+
+    #[test]
+    fn test_unwrap_entry_key_fails_loudly_on_invalid_key() {
+        let user_keys = make_keys(0x11);
+        let wrong_keys = make_keys(0x33);
+
+        assert!(unwrap_entry_key(&user_keys, Some("invalid")).is_err());
+
+        let enc_with_wrong =
+            rbw::cipherstring::CipherString::encrypt_symmetric(
+                &wrong_keys,
+                &[0x44; 64],
+            )
+            .unwrap()
+            .to_string();
+        assert!(unwrap_entry_key(&user_keys, Some(&enc_with_wrong)).is_err());
+    }
 }

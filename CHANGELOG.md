@@ -9,6 +9,11 @@
 * Replaced unmaintained `daemonize` dependency with a local Unix daemonization
   helper using `libc` and `rustix` (#15).
 
+### Fixed
+
+* `rbw edit` now encrypts updated fields using the item's per-entry `key` and
+  preserves `key` in `PUT /ciphers/{id}` requests (#3).
+
 ## [1.15.0] - 2025-12-31
 
 ### Added

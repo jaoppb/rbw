@@ -792,6 +792,8 @@ struct CiphersPutReq {
     password_history: Vec<CiphersPutReqHistory>,
     #[serde(rename = "encryptedFor")]
     encrypted_for: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<String>,
 }
 
 #[derive(serde::Serialize, Debug)]
@@ -1293,6 +1295,7 @@ impl Client {
                 })
                 .collect(),
             encrypted_for: encrypted_for.to_string(),
+            key: cipher.key.map(std::string::ToString::to_string),
         };
         let client = reqwest::blocking::Client::new();
         let res = client
@@ -1561,6 +1564,7 @@ pub struct CipherEdit<'a> {
     pub notes: Option<&'a str>,
     pub folder_uuid: Option<&'a str>,
     pub history: &'a [crate::db::HistoryEntry],
+    pub key: Option<&'a str>,
 }
 
 #[derive(Default)]
@@ -1780,9 +1784,32 @@ mod tests {
             secure_note: None,
             password_history: vec![],
             encrypted_for: "user-uuid-1".to_string(),
+            key: None,
         };
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(value["encryptedFor"], "user-uuid-1");
         assert_eq!(value["organizationId"], "org-uuid-1");
+        assert!(value.get("key").is_none());
+    }
+
+    #[test]
+    fn test_ciphers_put_req_serializes_key_when_present() {
+        let req = CiphersPutReq {
+            ty: 1,
+            folder_id: None,
+            organization_id: None,
+            name: "2.enc".to_string(),
+            notes: None,
+            login: None,
+            card: None,
+            identity: None,
+            fields: vec![],
+            secure_note: None,
+            password_history: vec![],
+            encrypted_for: "user-uuid-1".to_string(),
+            key: Some("2.itemkey".to_string()),
+        };
+        let value = serde_json::to_value(&req).unwrap();
+        assert_eq!(value["key"], "2.itemkey");
     }
 }
