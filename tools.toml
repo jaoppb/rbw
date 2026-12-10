@@ -55,6 +55,7 @@ documentation = "type:docs"
 unmanaged = "error"
 items = [
     { title = "v1.16.0", description = "Nix flake, tooling, CI hardening, and SSH integration enhancements", state = "open" },
+    { title = "v1.17.0", description = "Deprecate jaoppb/rbw in favor of jaoppb/tyr", state = "open" },
 ]
 
 [github.issue_templates]
