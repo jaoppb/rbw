@@ -1,5 +1,5 @@
 use anyhow::Context as _;
-use rand::RngCore as _;
+use rand::Rng as _;
 use sha2::Digest as _;
 
 pub async fn register(
@@ -653,12 +653,32 @@ async fn decrypt_cipher(
     cipherstring: &str,
     entry_key: Option<&str>,
     org_id: Option<&str>,
-) -> anyhow::Result<String> {
-    let mut state = state.lock().await;
-    if !state.master_password_reprompt_initialized() {
-        let db = load_db().await?;
-        state.set_master_password_reprompt(&db.entries);
+) -> anyhow::Result<zeroize::Zeroizing<String>> {
+    let needs_reprompt = {
+        let mut state = state.lock().await;
+        if !state.master_password_reprompt_initialized() {
+            let db = load_db().await?;
+            state.set_master_password_reprompt(&db.entries);
+        }
+        if state.key(org_id).is_none() {
+            return Err(anyhow::anyhow!(
+                "failed to find decryption keys in in-memory state"
+            ));
+        }
+
+        let mut sha256 = sha2::Sha256::new();
+        sha256.update(cipherstring);
+        let master_password_reprompt: [u8; 32] = sha256.finalize().into();
+        state
+            .master_password_reprompt
+            .contains(&master_password_reprompt)
+    };
+
+    if needs_reprompt {
+        reprompt_master_password(environment).await?;
     }
+
+    let state = state.lock().await;
     let Some(keys) = state.key(org_id) else {
         return Err(anyhow::anyhow!(
             "failed to find decryption keys in in-memory state"
@@ -666,26 +686,17 @@ async fn decrypt_cipher(
     };
     let entry_key = unwrap_entry_key(keys, entry_key)?;
 
-    let mut sha256 = sha2::Sha256::new();
-    sha256.update(cipherstring);
-    let master_password_reprompt: [u8; 32] = sha256.finalize().into();
-    if state
-        .master_password_reprompt
-        .contains(&master_password_reprompt)
-    {
-        reprompt_master_password(environment).await?;
-    }
-
     let cipherstring = rbw::cipherstring::CipherString::new(cipherstring)
         .context("failed to parse encrypted secret")?;
-    let plaintext = String::from_utf8(
-        cipherstring
-            .decrypt_symmetric(keys, entry_key.as_ref())
-            .context("failed to decrypt encrypted secret")?,
-    )
-    .context("failed to parse decrypted secret")?;
+    let bytes = cipherstring
+        .decrypt_symmetric(keys, entry_key.as_ref())
+        .context("failed to decrypt encrypted secret")?;
+    let plaintext = String::from_utf8(bytes).map_err(|e| {
+        let _ = zeroize::Zeroizing::new(e.into_bytes());
+        anyhow::anyhow!("failed to parse decrypted secret")
+    })?;
 
-    Ok(plaintext)
+    Ok(zeroize::Zeroizing::new(plaintext))
 }
 
 pub async fn decrypt(
@@ -699,7 +710,7 @@ pub async fn decrypt(
     let plaintext =
         decrypt_cipher(state, environment, cipherstring, entry_key, org_id)
             .await?;
-    respond_decrypt(sock, plaintext).await?;
+    respond_decrypt(sock, plaintext.as_str().to_owned()).await?;
 
     Ok(())
 }
@@ -1119,16 +1130,23 @@ pub async fn get_ssh_public_keys(
             ..
         } = &entry.data
         {
-            let plaintext = decrypt_cipher(
+            match decrypt_cipher(
                 state.clone(),
                 &environment,
                 encrypted,
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
             )
-            .await?;
-
-            pubkeys.push(plaintext);
+            .await
+            {
+                Ok(plaintext) => pubkeys.push(plaintext.as_str().to_owned()),
+                Err(e) => {
+                    log::warn!(
+                        "skipping SSH key entry {} that failed to decrypt: {e}",
+                        entry.id
+                    );
+                }
+            }
         }
     }
 
@@ -1137,8 +1155,8 @@ pub async fn get_ssh_public_keys(
 
 pub async fn find_ssh_private_key(
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
-    request_public_key: ssh_agent_lib::ssh_key::PublicKey,
-) -> anyhow::Result<ssh_agent_lib::ssh_key::PrivateKey> {
+    request_public_key: &ssh_key::PublicKey,
+) -> anyhow::Result<ssh_key::PrivateKey> {
     let environment = {
         let state = state.lock().await;
         state.set_timeout();
@@ -1146,11 +1164,28 @@ pub async fn find_ssh_private_key(
     };
     unlock_state(state.clone(), &environment).await?;
 
-    let request_bytes = request_public_key.to_bytes();
-
     let db = load_db().await?;
+    find_ssh_private_key_in_entries(
+        state,
+        &environment,
+        &db.entries,
+        request_public_key,
+    )
+    .await
+}
 
-    for entry in db.entries {
+async fn find_ssh_private_key_in_entries(
+    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    environment: &rbw::protocol::Environment,
+    entries: &[rbw::db::Entry],
+    request_public_key: &ssh_key::PublicKey,
+) -> anyhow::Result<ssh_key::PrivateKey> {
+    let request_bytes = request_public_key
+        .to_bytes()
+        .map_err(anyhow::Error::new)
+        .context("failed to encode requested SSH public key")?;
+
+    for entry in entries {
         if let rbw::db::EntryData::SshKey {
             private_key,
             public_key,
@@ -1160,20 +1195,46 @@ pub async fn find_ssh_private_key(
             let Some(public_key_enc) = public_key else {
                 continue;
             };
-            let public_key_plaintext = decrypt_cipher(
+            let public_key_plaintext = match decrypt_cipher(
                 state.clone(),
-                &environment,
+                environment,
                 public_key_enc,
                 entry.key.as_deref(),
                 entry.org_id.as_deref(),
             )
-            .await?;
-            let public_key_bytes =
-                ssh_agent_lib::ssh_key::PublicKey::from_openssh(
-                    &public_key_plaintext,
-                )
-                .map_err(anyhow::Error::new)?
-                .to_bytes();
+            .await
+            {
+                Ok(pt) => pt,
+                Err(e) => {
+                    log::warn!(
+                        "skipping SSH key entry {} that failed to decrypt: {e}",
+                        entry.id
+                    );
+                    continue;
+                }
+            };
+            let parsed_pubkey =
+                match ssh_key::PublicKey::from_openssh(&public_key_plaintext)
+                {
+                    Ok(pk) => pk,
+                    Err(e) => {
+                        log::warn!(
+                        "skipping unparseable SSH public key entry {}: {e}",
+                        entry.id
+                    );
+                        continue;
+                    }
+                };
+            let public_key_bytes = match parsed_pubkey.to_bytes() {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    log::warn!(
+                        "skipping unsupported SSH public key entry {}: {e}",
+                        entry.id
+                    );
+                    continue;
+                }
+            };
 
             if public_key_bytes == request_bytes {
                 let private_key_enc =
@@ -1183,15 +1244,15 @@ pub async fn find_ssh_private_key(
 
                 let private_key_plaintext = decrypt_cipher(
                     state.clone(),
-                    &environment,
+                    environment,
                     private_key_enc,
                     entry.key.as_deref(),
                     entry.org_id.as_deref(),
                 )
                 .await?;
 
-                return ssh_agent_lib::ssh_key::PrivateKey::from_openssh(
-                    private_key_plaintext,
+                return ssh_key::PrivateKey::from_openssh(
+                    private_key_plaintext.as_bytes(),
                 )
                 .map_err(anyhow::Error::new);
             }
@@ -1500,5 +1561,86 @@ mod tests {
             ..base
         };
         assert!(rekey_entry_with_keys(&undecryptable, &user_keys).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_find_ssh_private_key_skips_corrupt_entries() {
+        let user_keys = make_keys(0x11);
+        let mut rng = rand::rng();
+        let sk = ssh_key::PrivateKey::random(
+            &mut rng,
+            ssh_key::Algorithm::Ed25519,
+        )
+        .unwrap();
+        let pk_openssh = sk.public_key().to_openssh().unwrap();
+        let sk_openssh = sk.to_openssh(ssh_key::LineEnding::LF).unwrap();
+
+        let corrupt_entry = rbw::db::Entry {
+            id: "corrupt-ssh".to_string(),
+            org_id: None,
+            folder: None,
+            folder_id: None,
+            name: enc(&user_keys, "corrupt"),
+            data: rbw::db::EntryData::SshKey {
+                private_key: Some(enc(&user_keys, "bad-priv")),
+                public_key: Some(enc(&user_keys, "not-an-openssh-pubkey")),
+                fingerprint: None,
+            },
+            fields: vec![],
+            notes: None,
+            history: vec![],
+            key: None,
+            master_password_reprompt: rbw::api::CipherRepromptType::None,
+        };
+        let valid_entry = rbw::db::Entry {
+            id: "valid-ssh".to_string(),
+            org_id: None,
+            folder: None,
+            folder_id: None,
+            name: enc(&user_keys, "valid"),
+            data: rbw::db::EntryData::SshKey {
+                private_key: Some(enc(&user_keys, &sk_openssh)),
+                public_key: Some(enc(&user_keys, &pk_openssh)),
+                fingerprint: None,
+            },
+            fields: vec![],
+            notes: None,
+            history: vec![],
+            key: None,
+            master_password_reprompt: rbw::api::CipherRepromptType::None,
+        };
+
+        let (timeout, _rx) = crate::timeout::Timeout::new();
+        let (sync_timeout, _rx2) = crate::timeout::Timeout::new();
+        let state = crate::state::State {
+            priv_key: Some(user_keys),
+            org_keys: Some(std::collections::HashMap::new()),
+            timeout,
+            timeout_duration: std::time::Duration::from_secs(60),
+            sync_timeout,
+            sync_timeout_duration: std::time::Duration::from_secs(60),
+            notifications_handler: crate::notifications::Handler::new(),
+            master_password_reprompt: std::collections::HashSet::new(),
+            master_password_reprompt_initialized: true,
+            last_environment: rbw::protocol::Environment::default(),
+            #[cfg(feature = "clipboard")]
+            clipboard: None,
+        };
+        let state = std::sync::Arc::new(tokio::sync::Mutex::new(state));
+        let entries = vec![corrupt_entry, valid_entry];
+        let env = rbw::protocol::Environment::default();
+
+        let found = super::find_ssh_private_key_in_entries(
+            state,
+            &env,
+            &entries,
+            sk.public_key(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            found.public_key().to_bytes().unwrap(),
+            sk.public_key().to_bytes().unwrap()
+        );
     }
 }
