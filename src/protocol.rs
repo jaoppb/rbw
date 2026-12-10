@@ -1,5 +1,7 @@
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 
+const PROTOCOL_REVISION: u32 = 1;
+
 pub const VERSION: u32 = {
     const fn unwrap(res: &Result<u32, std::num::ParseIntError>) -> u32 {
         match res {
@@ -15,6 +17,7 @@ pub const VERSION: u32 = {
     unwrap(&u32::from_str_radix(major, 10)) * 1_000_000
         + unwrap(&u32::from_str_radix(minor, 10)) * 1_000_000
         + unwrap(&u32::from_str_radix(patch, 10)) * 1_000_000
+        + PROTOCOL_REVISION
 };
 
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
@@ -165,7 +168,7 @@ impl Environment {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Debug)]
+#[derive(serde::Serialize, serde::Deserialize)]
 #[serde(tag = "type")]
 pub enum Action {
     Login,
@@ -197,7 +200,53 @@ pub enum Action {
     Version,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Debug)]
+impl std::fmt::Debug for Action {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Login => f.write_str("Login"),
+            Self::Register => f.write_str("Register"),
+            Self::Unlock => f.write_str("Unlock"),
+            Self::CheckLock => f.write_str("CheckLock"),
+            Self::Lock => f.write_str("Lock"),
+            Self::Sync => f.write_str("Sync"),
+            Self::Decrypt {
+                cipherstring,
+                entry_key,
+                org_id,
+            } => f
+                .debug_struct("Decrypt")
+                .field("cipherstring", cipherstring)
+                .field("entry_key", entry_key)
+                .field("org_id", org_id)
+                .finish(),
+            Self::Encrypt {
+                plaintext: _,
+                entry_key,
+                org_id,
+            } => f
+                .debug_struct("Encrypt")
+                .field("plaintext", &"[REDACTED]")
+                .field("entry_key", entry_key)
+                .field("org_id", org_id)
+                .finish(),
+            Self::GenerateKey { org_id } => f
+                .debug_struct("GenerateKey")
+                .field("org_id", org_id)
+                .finish(),
+            Self::RekeyEntry { entry } => {
+                f.debug_struct("RekeyEntry").field("entry", entry).finish()
+            }
+            Self::ClipboardStore { text: _ } => f
+                .debug_struct("ClipboardStore")
+                .field("text", &"[REDACTED]")
+                .finish(),
+            Self::Quit => f.write_str("Quit"),
+            Self::Version => f.write_str("Version"),
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
 #[serde(tag = "type")]
 pub enum Response {
     Ack,
@@ -207,4 +256,68 @@ pub enum Response {
     GenerateKey { key: String },
     RekeyEntry { entry: crate::db::Entry },
     Version { version: u32 },
+}
+
+impl std::fmt::Debug for Response {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ack => f.write_str("Ack"),
+            Self::Error { error } => {
+                f.debug_struct("Error").field("error", error).finish()
+            }
+            Self::Decrypt { plaintext: _ } => f
+                .debug_struct("Decrypt")
+                .field("plaintext", &"[REDACTED]")
+                .finish(),
+            Self::Encrypt { cipherstring } => f
+                .debug_struct("Encrypt")
+                .field("cipherstring", cipherstring)
+                .finish(),
+            Self::GenerateKey { key } => {
+                f.debug_struct("GenerateKey").field("key", key).finish()
+            }
+            Self::RekeyEntry { entry } => {
+                f.debug_struct("RekeyEntry").field("entry", entry).finish()
+            }
+            Self::Version { version } => {
+                f.debug_struct("Version").field("version", version).finish()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_protocol_debug_redacts_plaintext() {
+        let enc = Action::Encrypt {
+            plaintext: "super-secret-value".to_string(),
+            entry_key: None,
+            org_id: None,
+        };
+        let enc_dbg = format!("{enc:?}");
+        assert!(!enc_dbg.contains("super-secret-value"));
+        assert!(enc_dbg.contains("[REDACTED]"));
+
+        let clip = Action::ClipboardStore {
+            text: "clipboard-secret".to_string(),
+        };
+        let clip_dbg = format!("{clip:?}");
+        assert!(!clip_dbg.contains("clipboard-secret"));
+        assert!(clip_dbg.contains("[REDACTED]"));
+
+        let dec = Response::Decrypt {
+            plaintext: "decrypted-secret".to_string(),
+        };
+        let dec_dbg = format!("{dec:?}");
+        assert!(!dec_dbg.contains("decrypted-secret"));
+        assert!(dec_dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn test_protocol_version_includes_revision() {
+        const { assert!(VERSION % 1_000_000 >= PROTOCOL_REVISION) };
+    }
 }

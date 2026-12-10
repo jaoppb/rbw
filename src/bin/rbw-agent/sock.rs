@@ -41,7 +41,7 @@ impl Sock {
             .await
             .context("failed to read message from socket")?;
         Ok(serde_json::from_str(&line)
-            .map_err(|e| format!("failed to parse message '{line}': {e}")))
+            .map_err(|e| format!("failed to parse message: {e}")))
     }
 }
 
@@ -53,4 +53,25 @@ pub fn listen() -> anyhow::Result<tokio::net::UnixListener> {
         .context("failed to listen on socket")?;
     log::debug!("listening on socket {}", path.to_string_lossy());
     Ok(sock)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_recv_redacts_malformed_json_payload() {
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let mut client = client;
+        let mut sock = Sock::new(server);
+
+        let secret = "my-top-secret-password-12345";
+        let malformed = format!("{{\"action\":{{\"type\":\"Encrypt\",\"plaintext\":\"{secret}\"}}}}\n").replace("}}", "}");
+        client.write_all(malformed.as_bytes()).await.unwrap();
+        client.flush().await.unwrap();
+
+        let err = sock.recv().await.unwrap().unwrap_err();
+        assert!(err.starts_with("failed to parse message: "));
+        assert!(!err.contains(secret));
+    }
 }
