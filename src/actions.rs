@@ -175,27 +175,21 @@ pub fn add(
     access_token: &str,
     refresh_token: &str,
     user_id: Option<&str>,
-    name: &str,
-    data: &crate::db::EntryData,
-    notes: Option<&str>,
-    folder_id: Option<&str>,
+    cipher: &crate::api::CipherAdd<'_>,
 ) -> Result<(Option<String>, ())> {
     with_exchange_refresh_token(access_token, refresh_token, |access_token| {
-        add_once(access_token, user_id, name, data, notes, folder_id)
+        add_once(access_token, user_id, cipher)
     })
 }
 
 fn add_once(
     access_token: &str,
     user_id: Option<&str>,
-    name: &str,
-    data: &crate::db::EntryData,
-    notes: Option<&str>,
-    folder_id: Option<&str>,
+    cipher: &crate::api::CipherAdd<'_>,
 ) -> Result<()> {
     let encrypted_for = resolve_user_id(user_id, access_token)?;
     let (client, _) = api_client()?;
-    client.add(access_token, name, data, notes, folder_id, &encrypted_for)?;
+    client.add(access_token, cipher, &encrypted_for)?;
     Ok(())
 }
 

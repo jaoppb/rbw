@@ -184,6 +184,12 @@ pub enum Action {
         entry_key: Option<String>,
         org_id: Option<String>,
     },
+    GenerateKey {
+        org_id: Option<String>,
+    },
+    RekeyEntry {
+        entry: crate::db::Entry,
+    },
     ClipboardStore {
         text: String,
     },
@@ -198,5 +204,7 @@ pub enum Response {
     Error { error: String },
     Decrypt { plaintext: String },
     Encrypt { cipherstring: String },
+    GenerateKey { key: String },
+    RekeyEntry { entry: crate::db::Entry },
     Version { version: u32 },
 }

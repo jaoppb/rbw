@@ -1,4 +1,5 @@
 use anyhow::Context as _;
+use rand::RngCore as _;
 use sha2::Digest as _;
 
 pub async fn register(
@@ -728,6 +729,238 @@ pub async fn encrypt(
     Ok(())
 }
 
+fn generate_item_key(
+    keys: &rbw::locked::Keys,
+) -> anyhow::Result<(rbw::locked::Keys, String)> {
+    let mut raw = rbw::locked::Vec::new();
+    raw.extend(std::iter::repeat_n(0, 64));
+    rand::rng().fill_bytes(raw.data_mut());
+    let enc_key =
+        rbw::cipherstring::CipherString::encrypt_symmetric(keys, raw.data())
+            .context("failed to encrypt individual item encryption key")?
+            .to_string();
+    Ok((rbw::locked::Keys::new(raw), enc_key))
+}
+
+pub async fn generate_key(
+    sock: &mut crate::sock::Sock,
+    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    org_id: Option<&str>,
+) -> anyhow::Result<()> {
+    let state = state.lock().await;
+    let Some(keys) = state.key(org_id) else {
+        return Err(anyhow::anyhow!(
+            "failed to find encryption keys in in-memory state"
+        ));
+    };
+    let (_, key) = generate_item_key(keys)?;
+    sock.send(&rbw::protocol::Response::GenerateKey { key })
+        .await?;
+
+    Ok(())
+}
+
+fn rekey_cipherstring(
+    cipherstring: &str,
+    keys: &rbw::locked::Keys,
+    item_keys: &rbw::locked::Keys,
+) -> anyhow::Result<String> {
+    let parsed = rbw::cipherstring::CipherString::new(cipherstring)
+        .context("failed to parse encrypted secret")?;
+    let plaintext = zeroize::Zeroizing::new(
+        parsed
+            .decrypt_symmetric(keys, None)
+            .context("failed to decrypt encrypted secret")?,
+    );
+    let reencrypted = rbw::cipherstring::CipherString::encrypt_symmetric(
+        item_keys, &plaintext,
+    )
+    .context("failed to re-encrypt secret with item key")?;
+    Ok(reencrypted.to_string())
+}
+
+fn rekey_opt(
+    value: Option<&str>,
+    keys: &rbw::locked::Keys,
+    item_keys: &rbw::locked::Keys,
+) -> anyhow::Result<Option<String>> {
+    value
+        .map(|s| rekey_cipherstring(s, keys, item_keys))
+        .transpose()
+}
+
+fn rekey_entry_data(
+    data: &rbw::db::EntryData,
+    keys: &rbw::locked::Keys,
+    item_keys: &rbw::locked::Keys,
+) -> anyhow::Result<rbw::db::EntryData> {
+    match data {
+        rbw::db::EntryData::Login {
+            username,
+            password,
+            totp,
+            uris,
+        } => Ok(rbw::db::EntryData::Login {
+            username: rekey_opt(username.as_deref(), keys, item_keys)?,
+            password: rekey_opt(password.as_deref(), keys, item_keys)?,
+            totp: rekey_opt(totp.as_deref(), keys, item_keys)?,
+            uris: uris
+                .iter()
+                .map(|uri| {
+                    Ok(rbw::db::Uri {
+                        uri: rekey_cipherstring(&uri.uri, keys, item_keys)?,
+                        match_type: uri.match_type,
+                    })
+                })
+                .collect::<anyhow::Result<_>>()?,
+        }),
+        rbw::db::EntryData::Card {
+            cardholder_name,
+            number,
+            brand,
+            exp_month,
+            exp_year,
+            code,
+        } => Ok(rbw::db::EntryData::Card {
+            cardholder_name: rekey_opt(
+                cardholder_name.as_deref(),
+                keys,
+                item_keys,
+            )?,
+            number: rekey_opt(number.as_deref(), keys, item_keys)?,
+            brand: rekey_opt(brand.as_deref(), keys, item_keys)?,
+            exp_month: rekey_opt(exp_month.as_deref(), keys, item_keys)?,
+            exp_year: rekey_opt(exp_year.as_deref(), keys, item_keys)?,
+            code: rekey_opt(code.as_deref(), keys, item_keys)?,
+        }),
+        rbw::db::EntryData::Identity {
+            title,
+            first_name,
+            middle_name,
+            last_name,
+            address1,
+            address2,
+            address3,
+            city,
+            state,
+            postal_code,
+            country,
+            phone,
+            email,
+            ssn,
+            license_number,
+            passport_number,
+            username,
+        } => Ok(rbw::db::EntryData::Identity {
+            title: rekey_opt(title.as_deref(), keys, item_keys)?,
+            first_name: rekey_opt(first_name.as_deref(), keys, item_keys)?,
+            middle_name: rekey_opt(middle_name.as_deref(), keys, item_keys)?,
+            last_name: rekey_opt(last_name.as_deref(), keys, item_keys)?,
+            address1: rekey_opt(address1.as_deref(), keys, item_keys)?,
+            address2: rekey_opt(address2.as_deref(), keys, item_keys)?,
+            address3: rekey_opt(address3.as_deref(), keys, item_keys)?,
+            city: rekey_opt(city.as_deref(), keys, item_keys)?,
+            state: rekey_opt(state.as_deref(), keys, item_keys)?,
+            postal_code: rekey_opt(postal_code.as_deref(), keys, item_keys)?,
+            country: rekey_opt(country.as_deref(), keys, item_keys)?,
+            phone: rekey_opt(phone.as_deref(), keys, item_keys)?,
+            email: rekey_opt(email.as_deref(), keys, item_keys)?,
+            ssn: rekey_opt(ssn.as_deref(), keys, item_keys)?,
+            license_number: rekey_opt(
+                license_number.as_deref(),
+                keys,
+                item_keys,
+            )?,
+            passport_number: rekey_opt(
+                passport_number.as_deref(),
+                keys,
+                item_keys,
+            )?,
+            username: rekey_opt(username.as_deref(), keys, item_keys)?,
+        }),
+        rbw::db::EntryData::SecureNote => Ok(rbw::db::EntryData::SecureNote),
+        rbw::db::EntryData::SshKey {
+            private_key,
+            public_key,
+            fingerprint,
+        } => Ok(rbw::db::EntryData::SshKey {
+            private_key: rekey_opt(private_key.as_deref(), keys, item_keys)?,
+            public_key: rekey_opt(public_key.as_deref(), keys, item_keys)?,
+            fingerprint: rekey_opt(fingerprint.as_deref(), keys, item_keys)?,
+        }),
+    }
+}
+
+fn rekey_entry_with_keys(
+    entry: &rbw::db::Entry,
+    keys: &rbw::locked::Keys,
+) -> anyhow::Result<rbw::db::Entry> {
+    if entry.key.is_some() {
+        return Err(anyhow::anyhow!(
+            "entry already has an individual encryption key"
+        ));
+    }
+
+    let (item_keys, enc_item_key) = generate_item_key(keys)?;
+    let name = rekey_cipherstring(&entry.name, keys, &item_keys)?;
+    let notes = rekey_opt(entry.notes.as_deref(), keys, &item_keys)?;
+    let data = rekey_entry_data(&entry.data, keys, &item_keys)?;
+    let fields = entry
+        .fields
+        .iter()
+        .map(|field| {
+            Ok(rbw::db::Field {
+                ty: field.ty,
+                name: rekey_opt(field.name.as_deref(), keys, &item_keys)?,
+                value: rekey_opt(field.value.as_deref(), keys, &item_keys)?,
+                linked_id: field.linked_id,
+            })
+        })
+        .collect::<anyhow::Result<_>>()?;
+    let history = entry
+        .history
+        .iter()
+        .map(|h| {
+            Ok(rbw::db::HistoryEntry {
+                last_used_date: h.last_used_date.clone(),
+                password: rekey_cipherstring(&h.password, keys, &item_keys)?,
+            })
+        })
+        .collect::<anyhow::Result<_>>()?;
+
+    Ok(rbw::db::Entry {
+        id: entry.id.clone(),
+        org_id: entry.org_id.clone(),
+        folder: entry.folder.clone(),
+        folder_id: entry.folder_id.clone(),
+        name,
+        data,
+        fields,
+        notes,
+        history,
+        key: Some(enc_item_key),
+        master_password_reprompt: entry.master_password_reprompt,
+    })
+}
+
+pub async fn rekey_entry(
+    sock: &mut crate::sock::Sock,
+    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    entry: &rbw::db::Entry,
+) -> anyhow::Result<()> {
+    let state = state.lock().await;
+    let Some(keys) = state.key(entry.org_id.as_deref()) else {
+        return Err(anyhow::anyhow!(
+            "failed to find encryption keys in in-memory state"
+        ));
+    };
+    let rekeyed = rekey_entry_with_keys(entry, keys)?;
+    sock.send(&rbw::protocol::Response::RekeyEntry { entry: rekeyed })
+        .await?;
+
+    Ok(())
+}
+
 #[cfg(feature = "clipboard")]
 pub async fn clipboard_store(
     sock: &mut crate::sock::Sock,
@@ -970,7 +1203,7 @@ pub async fn find_ssh_private_key(
 
 #[cfg(test)]
 mod tests {
-    use super::unwrap_entry_key;
+    use super::{generate_item_key, rekey_entry_with_keys, unwrap_entry_key};
 
     fn make_keys(seed: u8) -> rbw::locked::Keys {
         let mut vec = rbw::locked::Vec::new();
@@ -1024,5 +1257,248 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(unwrap_entry_key(&user_keys, Some(&enc_with_wrong)).is_err());
+    }
+
+    fn enc(keys: &rbw::locked::Keys, plaintext: &str) -> String {
+        rbw::cipherstring::CipherString::encrypt_symmetric(
+            keys,
+            plaintext.as_bytes(),
+        )
+        .unwrap()
+        .to_string()
+    }
+
+    fn dec(
+        keys: &rbw::locked::Keys,
+        entry_key: Option<&rbw::locked::Keys>,
+        cipherstring: &str,
+    ) -> String {
+        let cs = rbw::cipherstring::CipherString::new(cipherstring).unwrap();
+        String::from_utf8(cs.decrypt_symmetric(keys, entry_key).unwrap())
+            .unwrap()
+    }
+
+    #[test]
+    fn test_generate_item_key_is_valid_and_unique() {
+        let user_keys = make_keys(0x11);
+        let (item_keys_1, enc_1) = generate_item_key(&user_keys).unwrap();
+        let (item_keys_2, enc_2) = generate_item_key(&user_keys).unwrap();
+        assert_ne!(enc_1, enc_2);
+        assert_ne!(item_keys_1.enc_key(), item_keys_2.enc_key());
+
+        let unwrapped =
+            unwrap_entry_key(&user_keys, Some(&enc_1)).unwrap().unwrap();
+        assert_eq!(unwrapped.enc_key(), item_keys_1.enc_key());
+        assert_eq!(unwrapped.mac_key(), item_keys_1.mac_key());
+    }
+
+    fn make_login_entry(user_keys: &rbw::locked::Keys) -> rbw::db::Entry {
+        rbw::db::Entry {
+            id: "entry-1".to_string(),
+            org_id: None,
+            folder: Some(enc(user_keys, "work")),
+            folder_id: Some("folder-1".to_string()),
+            name: enc(user_keys, "example"),
+            data: rbw::db::EntryData::Login {
+                username: Some(enc(user_keys, "alice")),
+                password: Some(enc(user_keys, "s3cr3t")),
+                totp: Some(enc(user_keys, "JBSWY3DPEHPK3PXP")),
+                uris: vec![rbw::db::Uri {
+                    uri: enc(user_keys, "https://example.com"),
+                    match_type: Some(rbw::api::UriMatchType::Host),
+                }],
+            },
+            fields: vec![rbw::db::Field {
+                ty: Some(rbw::api::FieldType::Text),
+                name: Some(enc(user_keys, "pin")),
+                value: Some(enc(user_keys, "1234")),
+                linked_id: None,
+            }],
+            notes: Some(enc(user_keys, "some notes")),
+            history: vec![rbw::db::HistoryEntry {
+                last_used_date: "2025-01-01T00:00:00Z".to_string(),
+                password: enc(user_keys, "old-pw"),
+            }],
+            key: None,
+            master_password_reprompt: rbw::api::CipherRepromptType::Password,
+        }
+    }
+
+    #[test]
+    fn test_rekey_entry_login_round_trips_all_fields() {
+        let user_keys = make_keys(0x11);
+        let entry = make_login_entry(&user_keys);
+
+        let rekeyed = rekey_entry_with_keys(&entry, &user_keys).unwrap();
+        let item_keys = unwrap_entry_key(&user_keys, rekeyed.key.as_deref())
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            dec(&user_keys, Some(&item_keys), &rekeyed.name),
+            "example"
+        );
+        assert!(rbw::cipherstring::CipherString::new(&rekeyed.name)
+            .unwrap()
+            .decrypt_symmetric(&user_keys, None)
+            .is_err());
+        assert_eq!(
+            dec(
+                &user_keys,
+                Some(&item_keys),
+                rekeyed.notes.as_deref().unwrap()
+            ),
+            "some notes"
+        );
+        if let rbw::db::EntryData::Login {
+            username,
+            password,
+            totp,
+            uris,
+        } = &rekeyed.data
+        {
+            assert_eq!(
+                dec(
+                    &user_keys,
+                    Some(&item_keys),
+                    username.as_deref().unwrap()
+                ),
+                "alice"
+            );
+            assert_eq!(
+                dec(
+                    &user_keys,
+                    Some(&item_keys),
+                    password.as_deref().unwrap()
+                ),
+                "s3cr3t"
+            );
+            assert_eq!(
+                dec(&user_keys, Some(&item_keys), totp.as_deref().unwrap()),
+                "JBSWY3DPEHPK3PXP"
+            );
+            assert_eq!(
+                dec(&user_keys, Some(&item_keys), &uris[0].uri),
+                "https://example.com"
+            );
+            assert_eq!(
+                uris[0].match_type,
+                Some(rbw::api::UriMatchType::Host)
+            );
+        } else {
+            panic!("expected Login");
+        }
+        assert_eq!(
+            dec(
+                &user_keys,
+                Some(&item_keys),
+                rekeyed.fields[0].name.as_deref().unwrap()
+            ),
+            "pin"
+        );
+        assert_eq!(
+            dec(
+                &user_keys,
+                Some(&item_keys),
+                rekeyed.fields[0].value.as_deref().unwrap()
+            ),
+            "1234"
+        );
+        assert_eq!(
+            dec(&user_keys, Some(&item_keys), &rekeyed.history[0].password),
+            "old-pw"
+        );
+        assert_eq!(
+            rekeyed.master_password_reprompt,
+            rbw::api::CipherRepromptType::Password
+        );
+        assert_eq!(rekeyed.folder, entry.folder);
+    }
+
+    #[test]
+    fn test_rekey_entry_ssh_key_round_trips() {
+        let user_keys = make_keys(0x11);
+        let entry = rbw::db::Entry {
+            id: "ssh-1".to_string(),
+            org_id: None,
+            folder: None,
+            folder_id: None,
+            name: enc(&user_keys, "my-ssh"),
+            data: rbw::db::EntryData::SshKey {
+                private_key: Some(enc(&user_keys, "priv")),
+                public_key: Some(enc(&user_keys, "pub")),
+                fingerprint: Some(enc(&user_keys, "fp")),
+            },
+            fields: vec![],
+            notes: None,
+            history: vec![],
+            key: None,
+            master_password_reprompt: rbw::api::CipherRepromptType::None,
+        };
+
+        let rekeyed = rekey_entry_with_keys(&entry, &user_keys).unwrap();
+        let item_keys = unwrap_entry_key(&user_keys, rekeyed.key.as_deref())
+            .unwrap()
+            .unwrap();
+        if let rbw::db::EntryData::SshKey {
+            private_key,
+            public_key,
+            fingerprint,
+        } = &rekeyed.data
+        {
+            assert_eq!(
+                dec(
+                    &user_keys,
+                    Some(&item_keys),
+                    private_key.as_deref().unwrap()
+                ),
+                "priv"
+            );
+            assert_eq!(
+                dec(
+                    &user_keys,
+                    Some(&item_keys),
+                    public_key.as_deref().unwrap()
+                ),
+                "pub"
+            );
+            assert_eq!(
+                dec(
+                    &user_keys,
+                    Some(&item_keys),
+                    fingerprint.as_deref().unwrap()
+                ),
+                "fp"
+            );
+        } else {
+            panic!("expected SshKey");
+        }
+    }
+
+    #[test]
+    fn test_rekey_entry_fails_when_already_keyed_or_undecryptable() {
+        let user_keys = make_keys(0x11);
+        let wrong_keys = make_keys(0x33);
+        let base = rbw::db::Entry {
+            id: "e1".to_string(),
+            org_id: None,
+            folder: None,
+            folder_id: None,
+            name: enc(&user_keys, "name"),
+            data: rbw::db::EntryData::SecureNote,
+            fields: vec![],
+            notes: None,
+            history: vec![],
+            key: Some("2.existing".to_string()),
+            master_password_reprompt: rbw::api::CipherRepromptType::None,
+        };
+        assert!(rekey_entry_with_keys(&base, &user_keys).is_err());
+
+        let undecryptable = rbw::db::Entry {
+            key: None,
+            notes: Some(enc(&wrong_keys, "cannot-decrypt")),
+            ..base
+        };
+        assert!(rekey_entry_with_keys(&undecryptable, &user_keys).is_err());
     }
 }

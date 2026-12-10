@@ -768,8 +768,12 @@ struct CiphersPostReq {
     identity: Option<CipherIdentity>,
     #[serde(rename = "secureNote")]
     secure_note: Option<CipherSecureNote>,
+    #[serde(rename = "sshKey")]
+    ssh_key: Option<CipherSshKey>,
     #[serde(rename = "encryptedFor")]
     encrypted_for: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<String>,
 }
 
 #[derive(serde::Serialize, Debug)]
@@ -788,6 +792,8 @@ struct CiphersPutReq {
     fields: Vec<CipherField>,
     #[serde(rename = "secureNote")]
     secure_note: Option<CipherSecureNote>,
+    #[serde(rename = "sshKey")]
+    ssh_key: Option<CipherSshKey>,
     #[serde(rename = "passwordHistory")]
     password_history: Vec<CiphersPutReqHistory>,
     #[serde(rename = "encryptedFor")]
@@ -1213,23 +1219,22 @@ impl Client {
     pub fn add(
         &self,
         access_token: &str,
-        name: &str,
-        data: &crate::db::EntryData,
-        notes: Option<&str>,
-        folder_id: Option<&str>,
+        cipher: &CipherAdd<'_>,
         encrypted_for: &str,
     ) -> Result<()> {
-        let payloads = entry_data_payloads(data);
+        let payloads = entry_data_payloads(cipher.data);
         let req = CiphersPostReq {
             ty: 1,
-            folder_id: folder_id.map(std::string::ToString::to_string),
-            name: name.to_string(),
-            notes: notes.map(std::string::ToString::to_string),
+            folder_id: cipher.folder_id.map(std::string::ToString::to_string),
+            name: cipher.name.to_string(),
+            notes: cipher.notes.map(std::string::ToString::to_string),
             login: payloads.login,
             card: payloads.card,
             identity: payloads.identity,
             secure_note: payloads.secure_note,
+            ssh_key: payloads.ssh_key,
             encrypted_for: encrypted_for.to_string(),
+            key: cipher.key.map(std::string::ToString::to_string),
         };
         let client = reqwest::blocking::Client::new();
         let res = client
@@ -1262,7 +1267,7 @@ impl Client {
                 crate::db::EntryData::SecureNote => 2,
                 crate::db::EntryData::Card { .. } => 3,
                 crate::db::EntryData::Identity { .. } => 4,
-                crate::db::EntryData::SshKey { .. } => unreachable!(),
+                crate::db::EntryData::SshKey { .. } => 5,
             },
             folder_id: cipher
                 .folder_uuid
@@ -1276,6 +1281,7 @@ impl Client {
             card: payloads.card,
             identity: payloads.identity,
             secure_note: payloads.secure_note,
+            ssh_key: payloads.ssh_key,
             fields: cipher
                 .fields
                 .iter()
@@ -1555,6 +1561,14 @@ fn sso_query_code(
     Ok(sso_code.clone())
 }
 
+pub struct CipherAdd<'a> {
+    pub name: &'a str,
+    pub data: &'a crate::db::EntryData,
+    pub notes: Option<&'a str>,
+    pub folder_id: Option<&'a str>,
+    pub key: Option<&'a str>,
+}
+
 pub struct CipherEdit<'a> {
     pub id: &'a str,
     pub org_id: Option<&'a str>,
@@ -1573,6 +1587,7 @@ struct CipherPayloads {
     card: Option<CipherCard>,
     identity: Option<CipherIdentity>,
     secure_note: Option<CipherSecureNote>,
+    ssh_key: Option<CipherSshKey>,
 }
 
 fn entry_data_payloads(data: &crate::db::EntryData) -> CipherPayloads {
@@ -1662,7 +1677,17 @@ fn entry_data_payloads(data: &crate::db::EntryData) -> CipherPayloads {
         crate::db::EntryData::SecureNote => {
             payloads.secure_note = Some(CipherSecureNote {});
         }
-        crate::db::EntryData::SshKey { .. } => unreachable!(),
+        crate::db::EntryData::SshKey {
+            private_key,
+            public_key,
+            fingerprint,
+        } => {
+            payloads.ssh_key = Some(CipherSshKey {
+                private_key: private_key.clone(),
+                public_key: public_key.clone(),
+                fingerprint: fingerprint.clone(),
+            });
+        }
     }
     payloads
 }
@@ -1763,10 +1788,32 @@ mod tests {
             card: None,
             identity: None,
             secure_note: None,
+            ssh_key: None,
             encrypted_for: "user-uuid-1".to_string(),
+            key: None,
         };
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(value["encryptedFor"], "user-uuid-1");
+        assert!(value.get("key").is_none());
+    }
+
+    #[test]
+    fn test_ciphers_post_req_serializes_key_when_present() {
+        let req = CiphersPostReq {
+            ty: 1,
+            folder_id: None,
+            name: "2.enc".to_string(),
+            notes: None,
+            login: None,
+            card: None,
+            identity: None,
+            secure_note: None,
+            ssh_key: None,
+            encrypted_for: "user-uuid-1".to_string(),
+            key: Some("2.itemkey".to_string()),
+        };
+        let value = serde_json::to_value(&req).unwrap();
+        assert_eq!(value["key"], "2.itemkey");
     }
 
     #[test]
@@ -1782,6 +1829,7 @@ mod tests {
             identity: None,
             fields: vec![],
             secure_note: None,
+            ssh_key: None,
             password_history: vec![],
             encrypted_for: "user-uuid-1".to_string(),
             key: None,
@@ -1805,11 +1853,26 @@ mod tests {
             identity: None,
             fields: vec![],
             secure_note: None,
+            ssh_key: None,
             password_history: vec![],
             encrypted_for: "user-uuid-1".to_string(),
             key: Some("2.itemkey".to_string()),
         };
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(value["key"], "2.itemkey");
+    }
+
+    #[test]
+    fn test_entry_data_payloads_supports_ssh_key() {
+        let data = crate::db::EntryData::SshKey {
+            private_key: Some("2.priv".to_string()),
+            public_key: Some("2.pub".to_string()),
+            fingerprint: Some("2.fp".to_string()),
+        };
+        let payloads = entry_data_payloads(&data);
+        let ssh_key = payloads.ssh_key.unwrap();
+        assert_eq!(ssh_key.private_key.as_deref(), Some("2.priv"));
+        assert_eq!(ssh_key.public_key.as_deref(), Some("2.pub"));
+        assert_eq!(ssh_key.fingerprint.as_deref(), Some("2.fp"));
     }
 }

@@ -1521,26 +1521,31 @@ pub fn add(
     let mut access_token = db.access_token.as_ref().unwrap().clone();
     let refresh_token = db.refresh_token.as_ref().unwrap();
 
-    let name = crate::actions::encrypt(name, None, None)?;
+    let entry_key = crate::actions::generate_key(None)?;
+    let name = crate::actions::encrypt(name, Some(&entry_key), None)?;
 
     let username = username
-        .map(|username| crate::actions::encrypt(username, None, None))
+        .map(|username| {
+            crate::actions::encrypt(username, Some(&entry_key), None)
+        })
         .transpose()?;
 
     let contents = rbw::edit::edit("", HELP_PW)?;
 
     let (password, notes) = parse_editor(&contents);
     let password = password
-        .map(|password| crate::actions::encrypt(&password, None, None))
+        .map(|password| {
+            crate::actions::encrypt(&password, Some(&entry_key), None)
+        })
         .transpose()?;
     let notes = notes
-        .map(|notes| crate::actions::encrypt(&notes, None, None))
+        .map(|notes| crate::actions::encrypt(&notes, Some(&entry_key), None))
         .transpose()?;
     let uris: Vec<_> = uris
         .iter()
         .map(|uri| {
             Ok(rbw::db::Uri {
-                uri: crate::actions::encrypt(&uri.0, None, None)?,
+                uri: crate::actions::encrypt(&uri.0, Some(&entry_key), None)?,
                 match_type: uri.1,
             })
         })
@@ -1588,15 +1593,18 @@ pub fn add(
         &access_token,
         refresh_token,
         db.user_id.as_deref(),
-        &name,
-        &rbw::db::EntryData::Login {
-            username,
-            password,
-            uris,
-            totp: None,
+        &rbw::api::CipherAdd {
+            name: &name,
+            data: &rbw::db::EntryData::Login {
+                username,
+                password,
+                uris,
+                totp: None,
+            },
+            notes: notes.as_deref(),
+            folder_id: folder_id.as_deref(),
+            key: Some(&entry_key),
         },
-        notes.as_deref(),
-        folder_id.as_deref(),
     )? {
         db.access_token = Some(access_token);
         save_db(&db)?;
@@ -1627,16 +1635,24 @@ pub fn generate(
         let mut access_token = db.access_token.as_ref().unwrap().clone();
         let refresh_token = db.refresh_token.as_ref().unwrap();
 
-        let name = crate::actions::encrypt(name, None, None)?;
+        let entry_key = crate::actions::generate_key(None)?;
+        let name = crate::actions::encrypt(name, Some(&entry_key), None)?;
         let username = username
-            .map(|username| crate::actions::encrypt(username, None, None))
+            .map(|username| {
+                crate::actions::encrypt(username, Some(&entry_key), None)
+            })
             .transpose()?;
-        let password = crate::actions::encrypt(&password, None, None)?;
+        let password =
+            crate::actions::encrypt(&password, Some(&entry_key), None)?;
         let uris: Vec<_> = uris
             .iter()
             .map(|uri| {
                 Ok(rbw::db::Uri {
-                    uri: crate::actions::encrypt(&uri.0, None, None)?,
+                    uri: crate::actions::encrypt(
+                        &uri.0,
+                        Some(&entry_key),
+                        None,
+                    )?,
                     match_type: uri.1,
                 })
             })
@@ -1684,15 +1700,18 @@ pub fn generate(
             &access_token,
             refresh_token,
             db.user_id.as_deref(),
-            &name,
-            &rbw::db::EntryData::Login {
-                username,
-                password: Some(password),
-                uris,
-                totp: None,
+            &rbw::api::CipherAdd {
+                name: &name,
+                data: &rbw::db::EntryData::Login {
+                    username,
+                    password: Some(password),
+                    uris,
+                    totp: None,
+                },
+                notes: None,
+                folder_id: folder_id.as_deref(),
+                key: Some(&entry_key),
             },
-            None,
-            folder_id.as_deref(),
         )? {
             db.access_token = Some(access_token);
             save_db(&db)?;
@@ -1843,6 +1862,121 @@ pub fn history(
     }
 
     Ok(())
+}
+
+pub fn migrate_keys(dry_run: bool) -> anyhow::Result<()> {
+    unlock()?;
+
+    let mut db = load_db()?;
+    let entries = db.entries.clone();
+    let user_id = db.user_id.clone();
+
+    let (migrated, failed) = migrate_entries_with(
+        &entries,
+        dry_run,
+        |entry| {
+            crate::actions::decrypt(
+                &entry.name,
+                None,
+                entry.org_id.as_deref(),
+            )
+        },
+        crate::actions::rekey_entry,
+        |rekeyed| {
+            let access_token = db.access_token.as_ref().unwrap().clone();
+            let refresh_token = db.refresh_token.as_ref().unwrap().clone();
+            if let (Some(new_access_token), ()) = rbw::actions::edit(
+                &access_token,
+                &refresh_token,
+                user_id.as_deref(),
+                &rbw::api::CipherEdit {
+                    id: &rekeyed.id,
+                    org_id: rekeyed.org_id.as_deref(),
+                    name: &rekeyed.name,
+                    data: &rekeyed.data,
+                    fields: &rekeyed.fields,
+                    notes: rekeyed.notes.as_deref(),
+                    folder_uuid: rekeyed.folder_id.as_deref(),
+                    history: &rekeyed.history,
+                    key: rekeyed.key.as_deref(),
+                },
+            )? {
+                db.access_token = Some(new_access_token);
+                save_db(&db)?;
+            }
+            Ok(())
+        },
+    );
+
+    if dry_run {
+        return Ok(());
+    }
+
+    if migrated > 0 {
+        crate::actions::sync()?;
+    }
+
+    if failed > 0 {
+        return Err(anyhow::anyhow!(
+            "migrated {migrated} entries, {failed} failed"
+        ));
+    }
+
+    Ok(())
+}
+
+fn migrate_entries_with<N, R, E>(
+    entries: &[rbw::db::Entry],
+    dry_run: bool,
+    mut decrypt_name_fn: N,
+    mut rekey_fn: R,
+    mut edit_fn: E,
+) -> (usize, usize)
+where
+    N: FnMut(&rbw::db::Entry) -> anyhow::Result<String>,
+    R: FnMut(&rbw::db::Entry) -> anyhow::Result<rbw::db::Entry>,
+    E: FnMut(&rbw::db::Entry) -> anyhow::Result<()>,
+{
+    let pending: Vec<_> =
+        entries.iter().filter(|entry| entry.key.is_none()).collect();
+    if pending.is_empty() {
+        println!("no entries need key migration");
+        return (0, 0);
+    }
+
+    if dry_run {
+        for entry in &pending {
+            let label = decrypt_name_fn(entry)
+                .unwrap_or_else(|_| "<undecryptable>".to_string());
+            println!("{}\t{label}", entry.id);
+        }
+        println!("would migrate {} entries", pending.len());
+        return (pending.len(), 0);
+    }
+
+    let mut migrated = 0;
+    let mut failed = 0;
+    for entry in pending {
+        let label =
+            decrypt_name_fn(entry).unwrap_or_else(|_| entry.id.clone());
+        let rekeyed = match rekey_fn(entry) {
+            Ok(rekeyed) => rekeyed,
+            Err(e) => {
+                log::warn!("skipping {} ({label}): {e:#}", entry.id);
+                failed += 1;
+                continue;
+            }
+        };
+        if let Err(e) = edit_fn(&rekeyed) {
+            log::warn!("failed to update {} ({label}): {e:#}", entry.id);
+            failed += 1;
+            continue;
+        }
+        log::info!("migrated {} ({label})", entry.id);
+        migrated += 1;
+    }
+
+    (migrated, failed)
 }
 
 pub fn lock() -> anyhow::Result<()> {
@@ -4391,5 +4525,85 @@ mod test {
             search_entries_with(&entries, "needle", None, mock_decrypt);
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].id, "id-3");
+    }
+
+    #[test]
+    fn test_migrate_entries_skips_already_keyed_and_continues_on_error() {
+        let (mut keyed, _) = make_entry("keyed", None, None, &[]);
+        keyed.id = "id-keyed".to_string();
+        keyed.key = Some("2.already-keyed".to_string());
+
+        let (mut fail_rekey, _) = make_entry("fail-rekey", None, None, &[]);
+        fail_rekey.id = "id-fail-rekey".to_string();
+        let (mut fail_edit, _) = make_entry("fail-edit", None, None, &[]);
+        fail_edit.id = "id-fail-edit".to_string();
+        let (mut ok_entry, _) = make_entry("ok-entry", None, None, &[]);
+        ok_entry.id = "id-ok".to_string();
+
+        let entries = vec![keyed, fail_rekey, fail_edit, ok_entry];
+        let mut rekeyed_ids = vec![];
+        let mut edited_ids = vec![];
+
+        let (migrated, failed) = super::migrate_entries_with(
+            &entries,
+            false,
+            |e| Ok(e.id.clone()),
+            |e| {
+                rekeyed_ids.push(e.id.clone());
+                if e.id == "id-fail-rekey" {
+                    return Err(anyhow::anyhow!("missing org key"));
+                }
+                let mut out = e.clone();
+                out.key = Some("2.new-key".to_string());
+                Ok(out)
+            },
+            |e| {
+                edited_ids.push(e.id.clone());
+                if e.id == "id-fail-edit" {
+                    return Err(anyhow::anyhow!("500"));
+                }
+                Ok(())
+            },
+        );
+
+        assert_eq!(migrated, 1);
+        assert_eq!(failed, 2);
+        assert_eq!(
+            rekeyed_ids,
+            vec!["id-fail-rekey", "id-fail-edit", "id-ok"]
+        );
+        assert_eq!(edited_ids, vec!["id-fail-edit", "id-ok"]);
+    }
+
+    #[test]
+    fn test_migrate_entries_dry_run_does_not_mutate() {
+        let (mut pending, _) = make_entry("pending", None, None, &[]);
+        pending.id = "id-1".to_string();
+        let (mut keyed, _) = make_entry("keyed", None, None, &[]);
+        keyed.id = "id-2".to_string();
+        keyed.key = Some("2.existing".to_string());
+
+        let entries = vec![pending, keyed];
+        let mut rekey_called = false;
+        let mut edit_called = false;
+
+        let (would_migrate, failed) = super::migrate_entries_with(
+            &entries,
+            true,
+            |_| Ok("pending".to_string()),
+            |_| {
+                rekey_called = true;
+                unreachable!()
+            },
+            |_| {
+                edit_called = true;
+                unreachable!()
+            },
+        );
+
+        assert_eq!(would_migrate, 1);
+        assert_eq!(failed, 0);
+        assert!(!rekey_called);
+        assert!(!edit_called);
     }
 }
