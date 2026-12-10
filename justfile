@@ -60,22 +60,35 @@ workflows-check:
 actions-check:
     tools actions check
 
+# Lint and test helper scripts.
+scripts-check:
+    shellcheck scripts/*.sh
+    ./scripts/test-package-binaries.sh
+
 # Run every check that needs no network.
-check-offline: fmt-check lint doc-check deny workflows-check test
+check-offline: fmt-check lint doc-check deny workflows-check scripts-check test
 
 # Run every check, including network-dependent audits.
 check: check-offline deny-advisories actions-check
 
-# Build the static Nix release package and verify static linking and completions.
+# Build the Nix release package and verify binary linking and completions.
 build-release:
     #!/usr/bin/env bash
     set -euo pipefail
     out=$(nix build .#rbw --no-link --print-build-logs --print-out-paths)
+    os=$(uname -s)
     for bin in rbw rbw-agent; do
-        file -b -L "$out/bin/$bin" | grep -qE '(statically|static-pie) linked' || {
-            echo "$bin is not statically linked" >&2
-            exit 1
-        }
+        if [ "$os" = "Linux" ]; then
+            file -b -L "$out/bin/$bin" | grep -qE '(statically|static-pie) linked' || {
+                echo "$bin is not statically linked" >&2
+                exit 1
+            }
+        elif [ "$os" = "Darwin" ]; then
+            file -b -L "$out/bin/$bin" | grep -q 'Mach-O' || {
+                echo "$bin is not a Mach-O binary" >&2
+                exit 1
+            }
+        fi
     done
     for comp in \
         share/bash-completion/completions/rbw \
