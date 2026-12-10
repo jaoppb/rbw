@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Changed
+
+* Replaced unmaintained `humantime` dependency with a standard-library UTC
+  RFC 3339 timestamp formatter (#15).
+* Replaced unmaintained `daemonize` dependency with a local Unix daemonization
+  helper using `libc` and `rustix` (#15).
+
 ## [1.15.0] - 2025-12-31
 
 ### Added

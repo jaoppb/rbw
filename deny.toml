@@ -10,18 +10,15 @@ targets = [
 version = 2
 yanked = "deny"
 ignore = [
-    # this is a timing attack against using the rsa crate for encryption, but
-    # we only use rsa decryption here
+    # timing attack on rsa 0.9; held back by ssh-agent-lib -> ssh-key 0.6
+    # (tracked in #24)
     "RUSTSEC-2023-0071",
-    # this is only a warning about being unmaintained, the only known
-    # undefined behavior is in a function we don't use
-    "RUSTSEC-2025-0069",
-    # transitive via ssh-agent-lib -> ssh-key -> p256/p384/p521; no 0.5.x fix
+    # transitive via ssh-agent-lib -> ssh-key 0.6 -> p256/p384/p521;
+    # no 0.5.x fix (tracked in #24)
     "RUSTSEC-2026-0387",
-    # humantime is unmaintained; tracked in follow-up issue for replacement
-    "RUSTSEC-2026-0542",
     # curve25519-dalek 4.1.3 AVX-512 backend bug only affects nightly/AVX-512;
-    # held back by ed25519-dalek 2.2.0 via ssh-agent-lib
+    # held back by ed25519-dalek 2.2.0 via ssh-agent-lib -> ssh-key 0.6
+    # (tracked in #24)
     "RUSTSEC-2026-0620",
 ]
 

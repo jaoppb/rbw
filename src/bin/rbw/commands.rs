@@ -2307,6 +2307,37 @@ fn decrypt_cipher(entry: &rbw::db::Entry) -> anyhow::Result<DecryptedCipher> {
     })
 }
 
+/// Format a [`std::time::SystemTime`] as a UTC RFC 3339 timestamp with
+/// second precision (`YYYY-MM-DDTHH:MM:SSZ`).
+fn format_rfc3339(time: std::time::SystemTime) -> anyhow::Result<String> {
+    let secs = time
+        .duration_since(std::time::UNIX_EPOCH)
+        .context("system time is before unix epoch")?
+        .as_secs();
+    let days_since_epoch =
+        i64::try_from(secs / 86_400).context("system time out of range")?;
+    let day_secs = secs % 86_400;
+    let hour = day_secs / 3600;
+    let minute = (day_secs % 3600) / 60;
+    let second = day_secs % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (proleptic Gregorian, UTC).
+    let z = days_since_epoch + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+
+    Ok(format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
+    ))
+}
+
 type EditResult = (
     rbw::db::EntryData,
     Vec<rbw::db::Field>,
@@ -2348,10 +2379,7 @@ fn edit_login(
 
     if let Some(prev_password) = entry_password.clone() {
         let new_history_entry = rbw::db::HistoryEntry {
-            last_used_date: format!(
-                "{}",
-                humantime::format_rfc3339(std::time::SystemTime::now())
-            ),
+            last_used_date: format_rfc3339(std::time::SystemTime::now())?,
             password: prev_password,
         };
         history.insert(0, new_history_entry);
@@ -3989,6 +4017,32 @@ mod test {
         let decoded = decode_totp_secret("NBSW Y3DP EB3W 64TM MQQQ").unwrap();
         let want = b"hello world!".to_vec();
         assert!(decoded == want, "strips spaces");
+    }
+
+    #[test]
+    fn test_format_rfc3339() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        assert_eq!(
+            format_rfc3339(UNIX_EPOCH).unwrap(),
+            "1970-01-01T00:00:00Z"
+        );
+        assert_eq!(
+            format_rfc3339(UNIX_EPOCH + Duration::from_secs(951_868_799))
+                .unwrap(),
+            "2000-02-29T23:59:59Z"
+        );
+        assert_eq!(
+            format_rfc3339(UNIX_EPOCH + Duration::from_secs(1_709_210_096))
+                .unwrap(),
+            "2024-02-29T12:34:56Z"
+        );
+        assert_eq!(
+            format_rfc3339(UNIX_EPOCH + Duration::from_secs(4_107_542_400))
+                .unwrap(),
+            "2100-03-01T00:00:00Z"
+        );
+        assert!(format_rfc3339(UNIX_EPOCH - Duration::from_secs(1)).is_err());
     }
 
     #[track_caller]
