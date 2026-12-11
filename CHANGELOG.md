@@ -16,6 +16,12 @@
   preserved `reprompt`, `favorite`, and `collectionIds` on `PUT /ciphers/{id}`,
   and persisted item `creationDate`/`revisionDate` timestamps on synced
   entries (#31).
+* Added `rbw ssh generate` and `rbw ssh import` to create personal `SSH Key`
+  vault items. `generate` defaults to `ssh-mldsa44-ed25519` (also
+  `ed25519`, `ecdsa-p256`/`p384`/`p521`, and `rsa` with `--bits`, default
+  4096); `import` reads OpenSSH private keys (prompting via `pinentry` for
+  passphrases) and rejects `ssh-dss`, `sk-*`, and certificates. Both print
+  only the public key to stdout (#32).
 
 ### Changed
 
