@@ -22,6 +22,13 @@
   4096); `import` reads OpenSSH private keys (prompting via `pinentry` for
   passphrases) and rejects `ssh-dss`, `sk-*`, and certificates. Both print
   only the public key to stdout (#32).
+* Added `rbw ssh list`, `rbw ssh inspect`, and `rbw ssh audit`. They only
+  decrypt non-sensitive metadata (never `private_key` or hidden custom
+  fields), so they do not trigger master password reprompts and never print
+  private keys. `audit` flags `ssh-dss`, RSA keys below 3072 bits, and
+  unparseable keys, supports `--max-age <days>` (using `rotated_at`, then
+  `creationDate`, then `revisionDate`, with fractional-second and offset
+  RFC 3339 parsing) and `--strict` (#33).
 
 ### Changed
 

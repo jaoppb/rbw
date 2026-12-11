@@ -15,4 +15,5 @@ mod prelude;
 pub mod protocol;
 pub mod pwgen;
 pub mod sshkey;
+pub mod timestamp;
 pub mod wordlist;
