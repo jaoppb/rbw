@@ -455,6 +455,44 @@ enum Ssh {
         #[arg(long, help = "Output JSON instead of TSV")]
         raw: bool,
     },
+    #[command(
+        about = "Rotate an SSH key in place, keeping the vault item",
+        long_about = "Rotate an SSH key in place, keeping the vault item\n\n\
+            Replaces the private key, public key and fingerprint of an \
+            existing SSH key entry, keeping its folder, organization, \
+            favorite, reprompt setting and custom fields. The old \
+            fingerprint and the rotation date are appended to the notes and \
+            a `rotated_at` custom field is set. Prints only the new public \
+            key to stdout. The algorithm (and RSA size, when at least 3072 \
+            bits) is kept unless overridden; RSA keys below 3072 bits are \
+            upgraded to 4096 bits, and ssh-dss or unparseable keys require \
+            --algorithm. Asks for confirmation on a terminal; scripts must \
+            pass --yes. Deploy the new public key before removing the old \
+            one, as the old private key is not kept."
+    )]
+    Rotate {
+        #[arg(help = "Name or UUID of the SSH key entry", value_parser = commands::parse_needle)]
+        needle: commands::Needle,
+        #[arg(long, help = "Folder name to search in")]
+        folder: Option<String>,
+        #[arg(short, long, help = "Ignore case")]
+        ignorecase: bool,
+        #[arg(
+            long,
+            value_enum,
+            help = "Key algorithm [default: keep the current one]"
+        )]
+        algorithm: Option<SshAlgorithm>,
+        #[arg(long, help = "RSA key size in bits (rsa only, minimum 3072)")]
+        bits: Option<u32>,
+        #[arg(
+            long,
+            help = "Comment for the new key [default: keep the current one]"
+        )]
+        comment: Option<String>,
+        #[arg(long, help = "Do not ask for confirmation")]
+        yes: bool,
+    },
 }
 
 impl Ssh {
@@ -465,6 +503,7 @@ impl Ssh {
             Self::List { .. } => "list",
             Self::Inspect { .. } => "inspect",
             Self::Audit { .. } => "audit",
+            Self::Rotate { .. } => "rotate",
         }
         .to_string()
     }
@@ -682,6 +721,23 @@ fn run_ssh(ssh: Ssh) -> anyhow::Result<()> {
             strict,
             raw,
         } => commands::ssh_audit(max_age, strict, raw),
+        Ssh::Rotate {
+            needle,
+            folder,
+            ignorecase,
+            algorithm,
+            bits,
+            comment,
+            yes,
+        } => commands::ssh_rotate(&commands::SshRotateArgs {
+            needle: &needle,
+            folder: folder.as_deref(),
+            ignore_case: ignorecase,
+            algorithm: algorithm.map(Into::into),
+            bits,
+            comment: comment.as_deref(),
+            yes,
+        }),
     }
 }
 

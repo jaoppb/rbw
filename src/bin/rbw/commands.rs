@@ -2506,6 +2506,398 @@ pub fn ssh_audit(
     Ok(())
 }
 
+pub struct SshRotateArgs<'a> {
+    pub needle: &'a Needle,
+    pub folder: Option<&'a str>,
+    pub ignore_case: bool,
+    pub algorithm: Option<rbw::sshkey::Algorithm>,
+    pub bits: Option<u32>,
+    pub comment: Option<&'a str>,
+    pub yes: bool,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum RotateConfirm {
+    Skip,
+    Prompt,
+}
+
+fn rotate_confirm_mode(
+    yes: bool,
+    stdin_is_tty: bool,
+) -> anyhow::Result<RotateConfirm> {
+    if yes {
+        Ok(RotateConfirm::Skip)
+    } else if stdin_is_tty {
+        Ok(RotateConfirm::Prompt)
+    } else {
+        anyhow::bail!(
+            "refusing to rotate without confirmation: stdin is not a \
+             terminal, pass --yes to rotate non-interactively"
+        )
+    }
+}
+
+fn is_affirmative(answer: &str) -> bool {
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+fn algorithm_from_public(name: &str) -> Option<rbw::sshkey::Algorithm> {
+    use rbw::sshkey::Algorithm;
+    match name {
+        "ssh-mldsa44-ed25519" => Some(Algorithm::MlDsa44Ed25519),
+        "ssh-ed25519" => Some(Algorithm::Ed25519),
+        "ecdsa-sha2-nistp256" => Some(Algorithm::EcdsaP256),
+        "ecdsa-sha2-nistp384" => Some(Algorithm::EcdsaP384),
+        "ecdsa-sha2-nistp521" => Some(Algorithm::EcdsaP521),
+        "ssh-rsa" => Some(Algorithm::Rsa),
+        _ => None,
+    }
+}
+
+fn algorithm_label(
+    algorithm: rbw::sshkey::Algorithm,
+    bits: Option<u32>,
+) -> String {
+    use rbw::sshkey::Algorithm;
+    match algorithm {
+        Algorithm::MlDsa44Ed25519 => "ssh-mldsa44-ed25519".to_string(),
+        Algorithm::Ed25519 => "ssh-ed25519".to_string(),
+        Algorithm::EcdsaP256 => "ecdsa-sha2-nistp256".to_string(),
+        Algorithm::EcdsaP384 => "ecdsa-sha2-nistp384".to_string(),
+        Algorithm::EcdsaP521 => "ecdsa-sha2-nistp521".to_string(),
+        Algorithm::Rsa => format!(
+            "ssh-rsa ({} bits)",
+            bits.unwrap_or(rbw::sshkey::DEFAULT_RSA_BITS)
+        ),
+    }
+}
+
+/// Pick the algorithm and RSA size for the replacement key: keep the current
+/// one unless overridden, upgrade weak RSA keys, and refuse to guess for
+/// keys whose algorithm cannot be reused.
+fn resolve_rotation_key(
+    info: &rbw::sshkey::PublicInfo,
+    algorithm: Option<rbw::sshkey::Algorithm>,
+    bits: Option<u32>,
+) -> anyhow::Result<(rbw::sshkey::Algorithm, Option<u32>)> {
+    use rbw::sshkey::{
+        Algorithm, DEFAULT_RSA_BITS, MAX_RSA_BITS, MIN_RSA_BITS,
+    };
+
+    let current = algorithm_from_public(&info.algorithm);
+    let Some(algorithm) = algorithm.or(current) else {
+        anyhow::bail!(
+            "the current key ({}) cannot be rotated with the same \
+             algorithm, pass --algorithm to choose the new one",
+            info.algorithm
+        );
+    };
+    let bits = match (algorithm, bits) {
+        (Algorithm::Rsa, None) => Some(match (current, info.bits) {
+            (Some(Algorithm::Rsa), Some(old))
+                if (MIN_RSA_BITS..=MAX_RSA_BITS).contains(&old) =>
+            {
+                old
+            }
+            _ => DEFAULT_RSA_BITS,
+        }),
+        (_, bits) => bits,
+    };
+    rbw::sshkey::validate_bits(algorithm, bits)?;
+    Ok((algorithm, bits))
+}
+
+/// The previously stored fingerprint, else the one derived from the public
+/// key, if any.
+fn old_fingerprint_with<F>(
+    entry: &rbw::db::Entry,
+    info: &rbw::sshkey::PublicInfo,
+    decrypt: F,
+) -> Option<String>
+where
+    F: Fn(&str, Option<&str>, Option<&str>) -> anyhow::Result<String>,
+{
+    let stored = match &entry.data {
+        rbw::db::EntryData::SshKey { fingerprint, .. } => {
+            decrypt_optional_field_with(
+                "fingerprint",
+                fingerprint.as_deref(),
+                entry.key.as_deref(),
+                entry.org_id.as_deref(),
+                decrypt,
+            )
+        }
+        _ => None,
+    };
+    stored.filter(|fp| !fp.is_empty()).or_else(|| {
+        (info.fingerprint != "-").then(|| info.fingerprint.clone())
+    })
+}
+
+fn rotation_note(now: &str, old_fingerprint: Option<&str>) -> String {
+    format!(
+        "Rotated {now}: previous fingerprint {}",
+        old_fingerprint.unwrap_or("unknown")
+    )
+}
+
+fn append_rotation_note(existing: Option<&str>, line: &str) -> String {
+    existing
+        .filter(|notes| !notes.trim().is_empty())
+        .map_or_else(
+            || line.to_string(),
+            |notes| format!("{}\n\n{line}", notes.trim_end()),
+        )
+}
+
+/// Decrypts only what `rotate` needs to rewrite: the notes and the custom
+/// field names. Any failure aborts, so a rotation can never silently drop or
+/// corrupt them.
+fn decrypt_rotation_context_with<F>(
+    entry: &rbw::db::Entry,
+    decrypt: F,
+) -> anyhow::Result<(Option<String>, Vec<Option<String>>)>
+where
+    F: Fn(&str, Option<&str>, Option<&str>) -> anyhow::Result<String>,
+{
+    let key = entry.key.as_deref();
+    let org_id = entry.org_id.as_deref();
+    let notes = entry
+        .notes
+        .as_deref()
+        .map(|notes| decrypt(notes, key, org_id))
+        .transpose()
+        .context("failed to decrypt the notes, nothing was changed")?;
+    let names = entry
+        .fields
+        .iter()
+        .map(|field| {
+            field
+                .name
+                .as_deref()
+                .map(|name| decrypt(name, key, org_id))
+                .transpose()
+        })
+        .collect::<anyhow::Result<Vec<_>>>()
+        .context(
+            "failed to decrypt a custom field name, nothing was changed",
+        )?;
+    Ok((notes, names))
+}
+
+struct RotatedParts {
+    data: rbw::db::EntryData,
+    notes: String,
+    fields: Vec<rbw::db::Field>,
+}
+
+/// Build the new encrypted payload parts. `Hidden` fields (and everything
+/// else but `rotated_at`) are carried over verbatim as cipherstrings.
+fn build_rotated_parts_with<D, E>(
+    entry: &rbw::db::Entry,
+    material: &rbw::sshkey::KeyMaterial,
+    now: &str,
+    old_fingerprint: Option<&str>,
+    decrypt: D,
+    encrypt: E,
+) -> anyhow::Result<RotatedParts>
+where
+    D: Fn(&str, Option<&str>, Option<&str>) -> anyhow::Result<String>,
+    E: Fn(&str, Option<&str>, Option<&str>) -> anyhow::Result<String>,
+{
+    let key = entry.key.as_deref();
+    let org_id = entry.org_id.as_deref();
+    let (notes, names) = decrypt_rotation_context_with(entry, decrypt)?;
+
+    let notes = encrypt(
+        &append_rotation_note(
+            notes.as_deref(),
+            &rotation_note(now, old_fingerprint),
+        ),
+        key,
+        org_id,
+    )?;
+
+    let mut fields = entry.fields.clone();
+    let rotated = fields.iter().zip(&names).position(|(field, name)| {
+        matches!(field.ty, None | Some(rbw::api::FieldType::Text))
+            && name.as_deref() == Some(ROTATED_AT_FIELD)
+    });
+    let rotated_value = encrypt(now, key, org_id)?;
+    if let Some(index) = rotated {
+        fields[index].value = Some(rotated_value);
+    } else {
+        fields.push(rbw::db::Field {
+            ty: Some(rbw::api::FieldType::Text),
+            name: Some(encrypt(ROTATED_AT_FIELD, key, org_id)?),
+            value: Some(rotated_value),
+            linked_id: None,
+        });
+    }
+
+    let data = rbw::db::EntryData::SshKey {
+        private_key: Some(encrypt(&material.private_key, key, org_id)?),
+        public_key: Some(encrypt(&material.public_key, key, org_id)?),
+        fingerprint: Some(encrypt(&material.fingerprint, key, org_id)?),
+    };
+    Ok(RotatedParts {
+        data,
+        notes,
+        fields,
+    })
+}
+
+/// Fail unless the entry is still there with the `revisionDate` seen before
+/// the confirmation.
+fn check_revision_unchanged(
+    before: &rbw::db::Entry,
+    after: Option<&rbw::db::Entry>,
+) -> anyhow::Result<()> {
+    let Some(after) = after else {
+        anyhow::bail!(
+            "the SSH key entry no longer exists, rotation aborted and \
+             nothing was changed"
+        );
+    };
+    match (&before.revision_date, &after.revision_date) {
+        (Some(old), Some(new)) if old == new => Ok(()),
+        (Some(_), Some(_)) => anyhow::bail!(
+            "the SSH key entry was modified elsewhere while waiting, \
+             rotation aborted and nothing was changed; run it again"
+        ),
+        _ => anyhow::bail!(
+            "cannot verify the entry's revision date, rotation aborted and \
+             nothing was changed"
+        ),
+    }
+}
+
+fn confirm_rotation(
+    meta: &SshKeyMeta,
+    new_algorithm: rbw::sshkey::Algorithm,
+    new_bits: Option<u32>,
+) -> anyhow::Result<()> {
+    use std::io::BufRead as _;
+
+    eprintln!(
+        "Rotate SSH key '{}'{}?",
+        one_line(&meta.name),
+        meta.folder
+            .as_deref()
+            .map_or_else(String::new, |f| format!(" in '{}'", one_line(f)))
+    );
+    eprintln!(
+        "  current: {} {}",
+        meta.info.algorithm, meta.info.fingerprint
+    );
+    eprintln!("  new:     {}", algorithm_label(new_algorithm, new_bits));
+    eprintln!(
+        "The old private key is replaced and not kept; deploy the new \
+         public key before removing the old one."
+    );
+    eprint!("Continue? [y/N] ");
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().lock().read_line(&mut answer)?;
+    if !is_affirmative(&answer) {
+        anyhow::bail!("rotation cancelled");
+    }
+    Ok(())
+}
+
+pub fn ssh_rotate(args: &SshRotateArgs<'_>) -> anyhow::Result<()> {
+    use std::io::IsTerminal as _;
+
+    let confirm =
+        rotate_confirm_mode(args.yes, std::io::stdin().is_terminal())?;
+
+    unlock()?;
+    crate::actions::sync()?;
+    let db = load_db()?;
+    let entry =
+        find_ssh_entry(&db, args.needle, args.folder, args.ignore_case)?;
+    let meta = ssh_key_meta_with(&entry, crate::actions::decrypt)
+        .context("failed to decrypt SSH key entry")?;
+    let (algorithm, bits) =
+        resolve_rotation_key(&meta.info, args.algorithm, args.bits)?;
+    decrypt_rotation_context_with(&entry, crate::actions::decrypt)?;
+    let old_fingerprint =
+        old_fingerprint_with(&entry, &meta.info, crate::actions::decrypt);
+
+    if confirm == RotateConfirm::Prompt {
+        confirm_rotation(&meta, algorithm, bits)?;
+    }
+    crate::actions::reprompt(&entry.id)?;
+
+    // The vault may have changed while waiting for the confirmation or the
+    // master password; never overwrite a newer revision.
+    crate::actions::sync()?;
+    let mut db = load_db()?;
+    let fresh = db
+        .entries
+        .iter()
+        .find(|e| e.id == entry.id && is_ssh_key(e))
+        .cloned();
+    check_revision_unchanged(&entry, fresh.as_ref())?;
+    let Some(entry) = fresh else {
+        anyhow::bail!("the SSH key entry no longer exists");
+    };
+
+    let key = rbw::sshkey::generate(
+        algorithm,
+        bits,
+        args.comment.unwrap_or(&meta.info.comment),
+    )?;
+    let material = rbw::sshkey::key_material(&key, None)?;
+    let now = rbw::timestamp::format_rfc3339(std::time::SystemTime::now())?;
+    let parts = build_rotated_parts_with(
+        &entry,
+        &material,
+        &now,
+        old_fingerprint.as_deref(),
+        crate::actions::decrypt,
+        |plaintext, key, org_id| {
+            crate::actions::encrypt(plaintext, key, org_id)
+        },
+    )?;
+
+    let access_token = db.access_token.as_ref().unwrap();
+    let refresh_token = db.refresh_token.as_ref().unwrap();
+    if let (Some(access_token), ()) = rbw::actions::edit(
+        access_token,
+        refresh_token,
+        db.user_id.as_deref(),
+        &rbw::api::CipherEdit {
+            id: &entry.id,
+            org_id: entry.org_id.as_deref(),
+            name: &entry.name,
+            data: &parts.data,
+            fields: &parts.fields,
+            notes: Some(&parts.notes),
+            folder_uuid: entry.folder_id.as_deref(),
+            history: &entry.history,
+            key: entry.key.as_deref(),
+            reprompt: entry.master_password_reprompt,
+            favorite: entry.favorite,
+            collection_ids: entry.collection_ids.as_deref(),
+        },
+    )? {
+        db.access_token = Some(access_token);
+        save_db(&db)?;
+    }
+
+    println!("{}", material.public_key);
+    std::io::stdout().flush()?;
+    crate::actions::sync().map_err(|e| {
+        anyhow::anyhow!(
+            "the key was rotated and the new public key printed above, but \
+             syncing the local vault failed ({e:#}); run `rbw sync` and do \
+             not run rotate again"
+        )
+    })
+}
+
 pub fn edit(
     name: Needle,
     username: Option<&str>,
@@ -5658,5 +6050,283 @@ mod test {
         assert_eq!(row.matches('\t').count(), 5);
         assert!(!row.contains('\n'));
         assert!(row.ends_with("\t-"));
+    }
+
+    #[allow(clippy::unnecessary_wraps)]
+    fn mock_encrypt(
+        plaintext: &str,
+        _entry_key: Option<&str>,
+        _org_id: Option<&str>,
+    ) -> anyhow::Result<String> {
+        Ok(format!("enc:{plaintext}"))
+    }
+
+    fn new_material() -> rbw::sshkey::KeyMaterial {
+        let key = rbw::sshkey::generate(
+            rbw::sshkey::Algorithm::Ed25519,
+            None,
+            "new",
+        )
+        .unwrap();
+        rbw::sshkey::key_material(&key, None).unwrap()
+    }
+
+    #[test]
+    fn rotation_keeps_hidden_fields_verbatim_and_updates_rotated_at() {
+        let entry = ssh_entry("id", "ok:k", None, true);
+        let material = new_material();
+        let decrypted = std::cell::RefCell::new(Vec::new());
+        let parts = build_rotated_parts_with(
+            &entry,
+            &material,
+            "2025-01-02T03:04:05Z",
+            Some("SHA256:old"),
+            |value, key, org| {
+                decrypted.borrow_mut().push(value.to_string());
+                mock_decrypt(value, key, org)
+            },
+            mock_encrypt,
+        )
+        .unwrap();
+
+        // the hidden value and the private key are never decrypted
+        let decrypted = decrypted.borrow();
+        assert!(!decrypted.iter().any(|v| v == "HIDDEN-CIPHER"));
+        assert!(!decrypted.iter().any(|v| v == "PRIVATE-CIPHER"));
+
+        assert_eq!(parts.fields.len(), 2);
+        assert_eq!(parts.fields[1], entry.fields[1]);
+        assert_eq!(
+            parts.fields[0].value.as_deref(),
+            Some("enc:2025-01-02T03:04:05Z")
+        );
+        assert_eq!(parts.fields[0].name, entry.fields[0].name);
+        assert_eq!(parts.fields[0].ty, Some(rbw::api::FieldType::Text));
+    }
+
+    #[test]
+    fn rotation_adds_rotated_at_as_text_next_to_hidden_namesake() {
+        let mut entry = ssh_entry("id", "ok:k", None, false);
+        entry.fields.remove(0);
+        entry.fields.push(rbw::db::Field {
+            ty: Some(rbw::api::FieldType::Hidden),
+            name: Some("ok:rotated_at".to_string()),
+            value: Some("HIDDEN-ROTATED".to_string()),
+            linked_id: None,
+        });
+        let parts = build_rotated_parts_with(
+            &entry,
+            &new_material(),
+            "2025-01-02T03:04:05Z",
+            None,
+            mock_decrypt,
+            mock_encrypt,
+        )
+        .unwrap();
+        assert_eq!(parts.fields.len(), 3);
+        assert_eq!(parts.fields[1], entry.fields[1]);
+        assert_eq!(parts.fields[2].ty, Some(rbw::api::FieldType::Text));
+        assert_eq!(parts.fields[2].name.as_deref(), Some("enc:rotated_at"));
+    }
+
+    #[test]
+    fn rotation_appends_to_notes_and_never_stores_private_key_plaintext() {
+        let mut entry = ssh_entry("id", "ok:k", None, false);
+        entry.notes = Some("ok:keep me".to_string());
+        let material = new_material();
+        let parts = build_rotated_parts_with(
+            &entry,
+            &material,
+            "2025-01-02T03:04:05Z",
+            Some("SHA256:old"),
+            mock_decrypt,
+            mock_encrypt,
+        )
+        .unwrap();
+        assert_eq!(
+            parts.notes,
+            "enc:keep me\n\nRotated 2025-01-02T03:04:05Z: previous \
+             fingerprint SHA256:old"
+        );
+        let rbw::db::EntryData::SshKey {
+            private_key,
+            public_key,
+            fingerprint,
+        } = &parts.data
+        else {
+            panic!("not an ssh key");
+        };
+        assert_eq!(
+            private_key.as_deref(),
+            Some(format!("enc:{}", *material.private_key).as_str())
+        );
+        assert_eq!(
+            public_key.as_deref(),
+            Some(format!("enc:{}", material.public_key).as_str())
+        );
+        assert_eq!(
+            fingerprint.as_deref(),
+            Some(format!("enc:{}", material.fingerprint).as_str())
+        );
+        assert!(!parts.notes.contains(&*material.private_key));
+        assert!(parts.fields.iter().all(|f| {
+            !f.value
+                .as_deref()
+                .unwrap_or("")
+                .contains(&*material.private_key)
+        }));
+        assert_eq!(
+            append_rotation_note(None, &rotation_note("T", None)),
+            "Rotated T: previous fingerprint unknown"
+        );
+    }
+
+    #[test]
+    fn rotation_fails_closed_on_undecryptable_notes_or_field_names() {
+        let mut entry = ssh_entry("id", "ok:k", None, false);
+        entry.notes = Some("garbage".to_string());
+        let err = build_rotated_parts_with(
+            &entry,
+            &new_material(),
+            "T",
+            None,
+            mock_decrypt,
+            mock_encrypt,
+        );
+        assert!(err.is_err());
+
+        let mut entry = ssh_entry("id", "ok:k", None, false);
+        entry.fields[1].name = Some("garbage".to_string());
+        assert!(decrypt_rotation_context_with(&entry, mock_decrypt).is_err());
+    }
+
+    #[test]
+    fn old_fingerprint_prefers_stored_then_derived() {
+        let line = ed25519_line("");
+        let info = rbw::sshkey::inspect_public_key(Some(&line));
+        let mut entry = ssh_entry("id", "ok:k", None, false);
+        assert_eq!(
+            old_fingerprint_with(&entry, &info, mock_decrypt),
+            Some(info.fingerprint.clone())
+        );
+        entry.data = rbw::db::EntryData::SshKey {
+            private_key: None,
+            public_key: None,
+            fingerprint: Some("ok:SHA256:stored".to_string()),
+        };
+        assert_eq!(
+            old_fingerprint_with(&entry, &info, mock_decrypt).as_deref(),
+            Some("SHA256:stored")
+        );
+        assert_eq!(
+            old_fingerprint_with(
+                &ssh_entry("id", "ok:k", None, false),
+                &rbw::sshkey::PublicInfo::unknown(),
+                mock_decrypt
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn revision_conflict_aborts() {
+        let mut before = ssh_entry("id", "ok:k", None, false);
+        before.revision_date = Some("2025-01-01T00:00:00Z".to_string());
+        let same = before.clone();
+        assert!(check_revision_unchanged(&before, Some(&same)).is_ok());
+
+        let mut changed = before.clone();
+        changed.revision_date = Some("2025-01-01T00:00:01Z".to_string());
+        assert!(check_revision_unchanged(&before, Some(&changed)).is_err());
+        assert!(check_revision_unchanged(&before, None).is_err());
+
+        let mut missing = before;
+        missing.revision_date = None;
+        assert!(check_revision_unchanged(&missing, Some(&missing)).is_err());
+    }
+
+    #[test]
+    fn confirmation_requires_tty_or_yes() {
+        assert_eq!(
+            rotate_confirm_mode(true, false).unwrap(),
+            RotateConfirm::Skip
+        );
+        assert_eq!(
+            rotate_confirm_mode(true, true).unwrap(),
+            RotateConfirm::Skip
+        );
+        assert_eq!(
+            rotate_confirm_mode(false, true).unwrap(),
+            RotateConfirm::Prompt
+        );
+        assert!(rotate_confirm_mode(false, false).is_err());
+        assert!(is_affirmative(" Y\n"));
+        assert!(is_affirmative("yes"));
+        assert!(!is_affirmative(""));
+        assert!(!is_affirmative("n"));
+    }
+
+    fn rsa_info(bits: u32) -> rbw::sshkey::PublicInfo {
+        rbw::sshkey::PublicInfo {
+            algorithm: "ssh-rsa".to_string(),
+            bits: Some(bits),
+            fingerprint: "SHA256:x".to_string(),
+            comment: String::new(),
+            health: rbw::sshkey::Health::Ok,
+        }
+    }
+
+    #[test]
+    fn rotation_algorithm_rules() {
+        use rbw::sshkey::Algorithm;
+        let ed = rbw::sshkey::inspect_public_key(Some(&ed25519_line("")));
+
+        // keeps the current algorithm
+        assert_eq!(
+            resolve_rotation_key(&ed, None, None).unwrap(),
+            (Algorithm::Ed25519, None)
+        );
+        // keeps RSA size when >= 3072, upgrades weaker keys to 4096
+        assert_eq!(
+            resolve_rotation_key(&rsa_info(3072), None, None).unwrap(),
+            (Algorithm::Rsa, Some(3072))
+        );
+        assert_eq!(
+            resolve_rotation_key(&rsa_info(2048), None, None).unwrap(),
+            (Algorithm::Rsa, Some(4096))
+        );
+        // explicit bits win but must be >= 3072
+        assert_eq!(
+            resolve_rotation_key(&rsa_info(2048), None, Some(3072)).unwrap(),
+            (Algorithm::Rsa, Some(3072))
+        );
+        assert!(
+            resolve_rotation_key(&rsa_info(4096), None, Some(2048)).is_err()
+        );
+        // bits are rejected for non-RSA keys, current or overridden
+        assert!(resolve_rotation_key(&ed, None, Some(4096)).is_err());
+        assert!(resolve_rotation_key(
+            &rsa_info(4096),
+            Some(Algorithm::Ed25519),
+            Some(4096)
+        )
+        .is_err());
+        // switching to RSA from another algorithm defaults to 4096
+        assert_eq!(
+            resolve_rotation_key(&ed, Some(Algorithm::Rsa), None).unwrap(),
+            (Algorithm::Rsa, Some(4096))
+        );
+        // ssh-dss and unparseable keys require --algorithm
+        let mut dss = rsa_info(1024);
+        dss.algorithm = "ssh-dss".to_string();
+        assert!(resolve_rotation_key(&dss, None, None).is_err());
+        assert_eq!(
+            resolve_rotation_key(&dss, Some(Algorithm::Ed25519), None)
+                .unwrap(),
+            (Algorithm::Ed25519, None)
+        );
+        let unknown = rbw::sshkey::PublicInfo::unknown();
+        let err = resolve_rotation_key(&unknown, None, None).unwrap_err();
+        assert!(err.to_string().contains("--algorithm"));
     }
 }

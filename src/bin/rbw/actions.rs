@@ -168,6 +168,12 @@ pub fn rekey_entry(entry: &rbw::db::Entry) -> anyhow::Result<rbw::db::Entry> {
     }
 }
 
+pub fn reprompt(entry_id: &str) -> anyhow::Result<()> {
+    simple_action(rbw::protocol::Action::Reprompt {
+        entry_id: entry_id.to_string(),
+    })
+}
+
 pub fn clipboard_store(text: &str) -> anyhow::Result<()> {
     simple_action(rbw::protocol::Action::ClipboardStore {
         text: text.to_string(),

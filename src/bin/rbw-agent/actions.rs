@@ -976,6 +976,35 @@ pub async fn rekey_entry(
     Ok(())
 }
 
+pub async fn reprompt(
+    sock: &mut crate::sock::Sock,
+    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    environment: &rbw::protocol::Environment,
+    entry_id: &str,
+) -> anyhow::Result<()> {
+    let needs_reprompt = {
+        let mut state = state.lock().await;
+        if !state.master_password_reprompt_initialized() {
+            let db = load_db().await?;
+            state.set_master_password_reprompt(&db.entries);
+        }
+        if state.needs_unlock() {
+            return Err(anyhow::anyhow!(
+                "failed to find decryption keys in in-memory state"
+            ));
+        }
+        state.entry_needs_reprompt(entry_id)
+    };
+
+    if needs_reprompt {
+        reprompt_master_password(environment).await?;
+    }
+
+    respond_ack(sock).await?;
+
+    Ok(())
+}
+
 #[cfg(feature = "clipboard")]
 pub async fn clipboard_store(
     sock: &mut crate::sock::Sock,
@@ -1645,6 +1674,8 @@ mod tests {
             sync_timeout_duration: std::time::Duration::from_secs(60),
             notifications_handler: crate::notifications::Handler::new(),
             master_password_reprompt: std::collections::HashSet::new(),
+            master_password_reprompt_entries: std::collections::HashSet::new(
+            ),
             master_password_reprompt_initialized: true,
             last_environment: rbw::protocol::Environment::default(),
             #[cfg(feature = "clipboard")]

@@ -29,6 +29,16 @@
   unparseable keys, supports `--max-age <days>` (using `rotated_at`, then
   `creationDate`, then `revisionDate`, with fractional-second and offset
   RFC 3339 parsing) and `--strict` (#33).
+* Added `rbw ssh rotate` to replace an SSH key in place on a personal or
+  organization item, keeping its folder, collections, per-item key, reprompt
+  setting, favorite, custom fields (hidden ones stay encrypted verbatim) and
+  notes. It appends the old fingerprint and UTC date to the notes, sets a
+  `rotated_at` custom field, confirms on a terminal (or requires `--yes`),
+  syncs before and after confirming and aborts if the entry changed, keeps the
+  algorithm (upgrading RSA below 3072 bits to 4096; `ssh-dss` and unparseable
+  keys need `--algorithm`), and prints only the new public key (#37).
+* Added `protocol::Action::Reprompt` so `rbw-agent` enforces master password
+  reprompt for a whole entry without decrypting its secrets (#37).
 
 ### Changed
 

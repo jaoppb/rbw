@@ -1,6 +1,6 @@
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 
-const PROTOCOL_REVISION: u32 = 2;
+const PROTOCOL_REVISION: u32 = 3;
 
 pub const VERSION: u32 = {
     const fn unwrap(res: &Result<u32, std::num::ParseIntError>) -> u32 {
@@ -193,6 +193,11 @@ pub enum Action {
     RekeyEntry {
         entry: crate::db::Entry,
     },
+    /// Require a master password reprompt if the synced entry with this id
+    /// has `reprompt = 1`; a no-op otherwise.
+    Reprompt {
+        entry_id: String,
+    },
     ClipboardStore {
         text: String,
     },
@@ -236,6 +241,10 @@ impl std::fmt::Debug for Action {
             Self::RekeyEntry { entry } => {
                 f.debug_struct("RekeyEntry").field("entry", entry).finish()
             }
+            Self::Reprompt { entry_id } => f
+                .debug_struct("Reprompt")
+                .field("entry_id", entry_id)
+                .finish(),
             Self::ClipboardStore { text: _ } => f
                 .debug_struct("ClipboardStore")
                 .field("text", &"[REDACTED]")
@@ -314,6 +323,20 @@ mod tests {
         let dec_dbg = format!("{dec:?}");
         assert!(!dec_dbg.contains("decrypted-secret"));
         assert!(dec_dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn test_reprompt_action_round_trips() {
+        let json = serde_json::to_string(&Action::Reprompt {
+            entry_id: "abc".to_string(),
+        })
+        .unwrap();
+        assert_eq!(json, r#"{"type":"Reprompt","entry_id":"abc"}"#);
+        let action: Action = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            action,
+            Action::Reprompt { entry_id } if entry_id == "abc"
+        ));
     }
 
     #[test]
