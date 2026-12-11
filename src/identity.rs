@@ -92,3 +92,67 @@ impl Identity {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_password(s: &str) -> crate::locked::Password {
+        let mut v = crate::locked::Vec::new();
+        v.extend(s.as_bytes().iter().copied());
+        crate::locked::Password::new(v)
+    }
+
+    #[test]
+    fn test_kdf_pbkdf2_hkdf_deterministic_vector() {
+        let pw = make_password("correcthorsebatterystaple");
+        let id = Identity::new(
+            "  User@Example.COM  ",
+            &pw,
+            crate::api::KdfType::Pbkdf2,
+            100,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(id.email, "user@example.com");
+        assert_eq!(
+            crate::base64::encode(id.keys.enc_key()),
+            "5zRMliOWbUfUQnHw/6w5x50YDVIZK7OhjDqbhTT2wUM="
+        );
+        assert_eq!(
+            crate::base64::encode(id.keys.mac_key()),
+            "P/931K7xsU2JTS9QskvLhCVYrojlJA171OfoEnkYHlc="
+        );
+        assert_eq!(
+            crate::base64::encode(id.master_password_hash.hash()),
+            "LZTtEXp373Cqdlg7tG8R57ZGob3+oLSP1dHt9pBAOF4="
+        );
+    }
+
+    #[test]
+    fn test_kdf_argon2id_hkdf_deterministic_vector() {
+        let pw = make_password("correcthorsebatterystaple");
+        let id = Identity::new(
+            "user@example.com",
+            &pw,
+            crate::api::KdfType::Argon2id,
+            2,
+            Some(16),
+            Some(1),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::base64::encode(id.keys.enc_key()),
+            "GvDHq2jfiIBKGznzzq24TyGxQCMtmpdGAYP+0oY0bo0="
+        );
+        assert_eq!(
+            crate::base64::encode(id.keys.mac_key()),
+            "hlp7NPCkVq8mQ6gGxlzW+CAOWFTIzmNhb4wvJzVtanQ="
+        );
+        assert_eq!(
+            crate::base64::encode(id.master_password_hash.hash()),
+            "kOhVvviDtlGEt3rSeC+X71hm+wbnTbTgfMFGyvw5cjA="
+        );
+    }
+}

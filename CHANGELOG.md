@@ -15,6 +15,10 @@
   RFC 3339 timestamp formatter (#15).
 * Replaced unmaintained `daemonize` dependency with a local Unix daemonization
   helper using `libc` and `rustix` (#15).
+* Replaced `ssh-agent-lib` with an in-repo read-only SSH agent wire protocol
+  handler on `ssh-key` 0.7 and `rsa` 0.10, upgraded RustCrypto crates, bumped
+  MSRV to Rust 1.89, and resolved the remaining ignored RustSec advisories
+  (#24).
 
 ### Fixed
 
@@ -24,6 +28,10 @@
   command (#26).
 * `rbw edit` now encrypts updated fields using the item's per-entry `key` and
   preserves `key` in `PUT /ciphers/{id}` requests (#3).
+* Redacted plaintext secrets from `Action`/`Response` `Debug` output and
+  `rbw-agent` socket parse errors, wrapped decrypted SSH private keys in
+  `Zeroizing`, skipped corrupt SSH key entries with warnings, and released the
+  agent `State` mutex during `pinentry` reprompts (#24).
 
 ## [1.15.0] - 2025-12-31
 
