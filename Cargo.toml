@@ -65,6 +65,7 @@ sha2 = "0.11.3"
 signature = "3.0.0"
 ssh-key = { version = "0.7.0", features = [
     "ed25519",
+    "encryption",
     "mldsa44-ed25519",
     "p256",
     "p384",

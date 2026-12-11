@@ -229,6 +229,12 @@ enum Opt {
         migrate: Migrate,
     },
 
+    #[command(about = "Manage SSH key entries")]
+    Ssh {
+        #[command(subcommand)]
+        ssh: Ssh,
+    },
+
     #[command(about = "Lock the password database")]
     Lock,
 
@@ -268,6 +274,7 @@ impl Opt {
             Self::Migrate { migrate } => {
                 format!("migrate {}", migrate.subcommand_name())
             }
+            Self::Ssh { ssh } => format!("ssh {}", ssh.subcommand_name()),
             Self::Lock => "lock".to_string(),
             Self::Purge => "purge".to_string(),
             Self::StopAgent => "stop-agent".to_string(),
@@ -328,6 +335,92 @@ enum Migrate {
         )]
         dry_run: bool,
     },
+}
+
+#[derive(Copy, Clone, Debug, clap::ValueEnum)]
+enum SshAlgorithm {
+    #[value(name = "mldsa44-ed25519")]
+    Mldsa44Ed25519,
+    #[value(name = "ed25519")]
+    Ed25519,
+    #[value(name = "ecdsa-p256")]
+    EcdsaP256,
+    #[value(name = "ecdsa-p384")]
+    EcdsaP384,
+    #[value(name = "ecdsa-p521")]
+    EcdsaP521,
+    #[value(name = "rsa")]
+    Rsa,
+}
+
+impl From<SshAlgorithm> for rbw::sshkey::Algorithm {
+    fn from(alg: SshAlgorithm) -> Self {
+        match alg {
+            SshAlgorithm::Mldsa44Ed25519 => Self::MlDsa44Ed25519,
+            SshAlgorithm::Ed25519 => Self::Ed25519,
+            SshAlgorithm::EcdsaP256 => Self::EcdsaP256,
+            SshAlgorithm::EcdsaP384 => Self::EcdsaP384,
+            SshAlgorithm::EcdsaP521 => Self::EcdsaP521,
+            SshAlgorithm::Rsa => Self::Rsa,
+        }
+    }
+}
+
+#[derive(Debug, clap::Parser)]
+enum Ssh {
+    #[command(
+        about = "Generate a new SSH key and store it in the vault",
+        long_about = "Generate a new SSH key and store it in the vault\n\n\
+            Prints only the OpenSSH public key line to stdout. The default \
+            algorithm (mldsa44-ed25519) requires OpenSSH >= 10.6p2; use \
+            --algorithm ed25519 for broader compatibility."
+    )]
+    Generate {
+        #[arg(help = "Name of the new SSH key entry")]
+        name: String,
+        #[arg(
+            long,
+            value_enum,
+            help = "Key algorithm [default: mldsa44-ed25519]"
+        )]
+        algorithm: Option<SshAlgorithm>,
+        #[arg(
+            long,
+            help = "RSA key size in bits (rsa only, default 4096, minimum 3072)"
+        )]
+        bits: Option<u32>,
+        #[arg(long, help = "Comment to embed in the key")]
+        comment: Option<String>,
+        #[arg(long, help = "Folder name to store the entry in")]
+        folder: Option<String>,
+    },
+    #[command(
+        about = "Import an existing OpenSSH private key into the vault",
+        long_about = "Import an existing OpenSSH private key into the vault\n\n\
+            Passphrase-protected keys are decrypted via pinentry and stored \
+            unencrypted inside the end-to-end encrypted vault item. Prints \
+            only the OpenSSH public key line to stdout."
+    )]
+    Import {
+        #[arg(help = "Name of the new SSH key entry")]
+        name: String,
+        #[arg(help = "Path to the OpenSSH private key file")]
+        path: std::path::PathBuf,
+        #[arg(long, help = "Comment overriding the key's embedded comment")]
+        comment: Option<String>,
+        #[arg(long, help = "Folder name to store the entry in")]
+        folder: Option<String>,
+    },
+}
+
+impl Ssh {
+    fn subcommand_name(&self) -> String {
+        match self {
+            Self::Generate { .. } => "generate",
+            Self::Import { .. } => "import",
+        }
+        .to_string()
+    }
 }
 
 impl Migrate {
@@ -497,13 +590,46 @@ fn run_migrate(migrate: &Migrate) -> anyhow::Result<()> {
     }
 }
 
+fn run_config(config: Config) -> anyhow::Result<()> {
+    match config {
+        Config::Show => commands::config_show(),
+        Config::Set { key, value } => commands::config_set(&key, &value),
+        Config::Unset { key } => commands::config_unset(&key),
+    }
+}
+
+fn run_ssh(ssh: Ssh) -> anyhow::Result<()> {
+    match ssh {
+        Ssh::Generate {
+            name,
+            algorithm,
+            bits,
+            comment,
+            folder,
+        } => commands::ssh_generate(
+            &name,
+            algorithm.map(Into::into),
+            bits,
+            comment.as_deref(),
+            folder.as_deref(),
+        ),
+        Ssh::Import {
+            name,
+            path,
+            comment,
+            folder,
+        } => commands::ssh_import(
+            &name,
+            &path,
+            comment.as_deref(),
+            folder.as_deref(),
+        ),
+    }
+}
+
 fn run(opt: Opt) -> anyhow::Result<()> {
     match opt {
-        Opt::Config { config } => match config {
-            Config::Show => commands::config_show(),
-            Config::Set { key, value } => commands::config_set(&key, &value),
-            Config::Unset { key } => commands::config_unset(&key),
-        },
+        Opt::Config { config } => run_config(config),
         Opt::Register => commands::register(),
         Opt::Login => commands::login(),
         Opt::Unlock => commands::unlock(),
@@ -590,6 +716,7 @@ fn run(opt: Opt) -> anyhow::Result<()> {
             run_find_action(find_args, commands::history)
         }
         Opt::Migrate { migrate } => run_migrate(&migrate),
+        Opt::Ssh { ssh } => run_ssh(ssh),
         Opt::Lock => commands::lock(),
         Opt::Purge => commands::purge(),
         Opt::StopAgent => commands::stop_agent(),

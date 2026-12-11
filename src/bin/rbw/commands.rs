@@ -1729,6 +1729,262 @@ pub fn generate(
     Ok(())
 }
 
+const SSH_PASSPHRASE_ATTEMPTS: u32 = 3;
+
+pub fn ssh_generate(
+    name: &str,
+    algorithm: Option<rbw::sshkey::Algorithm>,
+    bits: Option<u32>,
+    comment: Option<&str>,
+    folder: Option<&str>,
+) -> anyhow::Result<()> {
+    if algorithm.is_none() {
+        eprintln!(
+            "note: defaulting to ssh-mldsa44-ed25519, which requires \
+             OpenSSH >= 10.6p2 on the client and server; pass --algorithm \
+             ed25519 for broader compatibility"
+        );
+    }
+    let key = rbw::sshkey::generate(
+        algorithm.unwrap_or(rbw::sshkey::Algorithm::MlDsa44Ed25519),
+        bits,
+        comment.unwrap_or(""),
+    )?;
+    let material = rbw::sshkey::key_material(&key, None)?;
+    ssh_store(name, &material, folder)?;
+    println!("{}", material.public_key);
+    Ok(())
+}
+
+pub fn ssh_import(
+    name: &str,
+    path: &std::path::Path,
+    comment: Option<&str>,
+    folder: Option<&str>,
+) -> anyhow::Result<()> {
+    let pem = read_ssh_private_key_file(path)?;
+    let mut key = rbw::sshkey::parse_private_key(&pem)?;
+    if key.is_encrypted() {
+        key = decrypt_ssh_private_key(&key)?;
+    }
+    if let Some(bits) = rbw::sshkey::rsa_bits(&key) {
+        if bits < rbw::sshkey::MIN_RSA_BITS {
+            eprintln!(
+                "warning: importing a {bits}-bit RSA key; keys smaller than \
+                 {} bits are considered weak",
+                rbw::sshkey::MIN_RSA_BITS
+            );
+        }
+    }
+    let material = rbw::sshkey::key_material(&key, comment)?;
+    ssh_store(name, &material, folder)?;
+    println!("{}", material.public_key);
+    Ok(())
+}
+
+fn read_ssh_private_key_file(
+    path: &std::path::Path,
+) -> anyhow::Result<zeroize::Zeroizing<String>> {
+    use std::io::Read as _;
+
+    let display = path.display();
+    let meta = std::fs::metadata(path)
+        .with_context(|| format!("failed to stat {display}"))?;
+    if !meta.is_file() {
+        anyhow::bail!("{display} is not a regular file");
+    }
+    if meta.len() > rbw::sshkey::MAX_IMPORT_SIZE {
+        anyhow::bail!(
+            "{display} is larger than {} bytes",
+            rbw::sshkey::MAX_IMPORT_SIZE
+        );
+    }
+    let mut buf = zeroize::Zeroizing::new(Vec::new());
+    std::fs::File::open(path)
+        .with_context(|| format!("failed to open {display}"))?
+        .take(rbw::sshkey::MAX_IMPORT_SIZE + 1)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("failed to read {display}"))?;
+    if u64::try_from(buf.len())? > rbw::sshkey::MAX_IMPORT_SIZE {
+        anyhow::bail!(
+            "{display} is larger than {} bytes",
+            rbw::sshkey::MAX_IMPORT_SIZE
+        );
+    }
+    let text = std::str::from_utf8(&buf)
+        .map_err(|_| anyhow::anyhow!("{display} is not a text file"))?;
+    Ok(zeroize::Zeroizing::new(text.to_string()))
+}
+
+fn decrypt_ssh_private_key(
+    key: &ssh_key::PrivateKey,
+) -> anyhow::Result<ssh_key::PrivateKey> {
+    let pinentry = rbw::config::Config::load()?.pinentry;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("failed to start async runtime")?;
+    let environment = crate::actions::get_environment();
+    let mut err: Option<&str> = None;
+    for _ in 0..SSH_PASSPHRASE_ATTEMPTS {
+        // The prompt texts are static so nothing user-controlled reaches
+        // the Assuan protocol.
+        let passphrase = runtime
+            .block_on(rbw::pinentry::getpin(
+                &pinentry,
+                "Passphrase",
+                "Enter the passphrase of the SSH private key to import",
+                err,
+                &environment,
+                false,
+            ))
+            .context("failed to read passphrase from pinentry")?;
+        if let Ok(decrypted) = key.decrypt(passphrase.password()) {
+            return Ok(decrypted);
+        }
+        err = Some("Incorrect passphrase, please try again");
+    }
+    anyhow::bail!(
+        "failed to decrypt private key after {SSH_PASSPHRASE_ATTEMPTS} \
+         attempts"
+    )
+}
+
+fn ssh_duplicate_exists_with<F>(
+    entries: &[rbw::db::Entry],
+    name: &str,
+    folder: Option<&str>,
+    decrypt: F,
+) -> bool
+where
+    F: Fn(&str, Option<&str>, Option<&str>) -> anyhow::Result<String>,
+{
+    entries.iter().any(|entry| {
+        if entry.org_id.is_some()
+            || !matches!(entry.data, rbw::db::EntryData::SshKey { .. })
+        {
+            return false;
+        }
+        let Ok(entry_name) = decrypt(&entry.name, entry.key.as_deref(), None)
+        else {
+            return false;
+        };
+        if entry_name != name {
+            return false;
+        }
+        let entry_folder = match entry.folder.as_deref() {
+            Some(folder) => match decrypt(folder, None, None) {
+                Ok(folder) => Some(folder),
+                Err(_) => return false,
+            },
+            None => None,
+        };
+        entry_folder.as_deref() == folder
+    })
+}
+
+fn ssh_store(
+    name: &str,
+    material: &rbw::sshkey::KeyMaterial,
+    folder: Option<&str>,
+) -> anyhow::Result<()> {
+    unlock()?;
+    crate::actions::sync()?;
+
+    let mut db = load_db()?;
+    if ssh_duplicate_exists_with(
+        &db.entries,
+        name,
+        folder,
+        crate::actions::decrypt,
+    ) {
+        anyhow::bail!(
+            "an SSH key named '{name}' already exists{}",
+            folder.map_or_else(String::new, |f| format!(" in folder '{f}'"))
+        );
+    }
+    // unwrap is safe here because the call to unlock above is guaranteed to
+    // populate these or error
+    let mut access_token = db.access_token.as_ref().unwrap().clone();
+    let refresh_token = db.refresh_token.as_ref().unwrap();
+
+    let entry_key = crate::actions::generate_key(None)?;
+    let enc_name = crate::actions::encrypt(name, Some(&entry_key), None)?;
+    let enc_private = crate::actions::encrypt(
+        &material.private_key,
+        Some(&entry_key),
+        None,
+    )?;
+    let enc_public = crate::actions::encrypt(
+        &material.public_key,
+        Some(&entry_key),
+        None,
+    )?;
+    let enc_fingerprint = crate::actions::encrypt(
+        &material.fingerprint,
+        Some(&entry_key),
+        None,
+    )?;
+
+    let mut folder_id = None;
+    if let Some(folder_name) = folder {
+        let (new_access_token, folders) =
+            rbw::actions::list_folders(&access_token, refresh_token)?;
+        if let Some(new_access_token) = new_access_token {
+            access_token.clone_from(&new_access_token);
+            db.access_token = Some(new_access_token);
+            save_db(&db)?;
+        }
+        for (id, enc_folder) in folders {
+            if crate::actions::decrypt(&enc_folder, None, None)?
+                == folder_name
+            {
+                folder_id = Some(id);
+            }
+        }
+        if folder_id.is_none() {
+            let (new_access_token, id) = rbw::actions::create_folder(
+                &access_token,
+                refresh_token,
+                &crate::actions::encrypt(folder_name, None, None)?,
+            )?;
+            if let Some(new_access_token) = new_access_token {
+                access_token.clone_from(&new_access_token);
+                db.access_token = Some(new_access_token);
+                save_db(&db)?;
+            }
+            folder_id = Some(id);
+        }
+    }
+
+    if let (Some(access_token), ()) = rbw::actions::add(
+        &access_token,
+        refresh_token,
+        db.user_id.as_deref(),
+        &rbw::api::CipherAdd {
+            name: &enc_name,
+            data: &rbw::db::EntryData::SshKey {
+                private_key: Some(enc_private),
+                public_key: Some(enc_public),
+                fingerprint: Some(enc_fingerprint),
+            },
+            notes: None,
+            folder_id: folder_id.as_deref(),
+            key: Some(&entry_key),
+            reprompt: rbw::api::CipherRepromptType::None,
+            favorite: None,
+            collection_ids: None,
+        },
+    )? {
+        db.access_token = Some(access_token);
+        save_db(&db)?;
+    }
+
+    crate::actions::sync()?;
+
+    Ok(())
+}
+
 pub fn edit(
     name: Needle,
     username: Option<&str>,
@@ -4629,5 +4885,79 @@ mod test {
         assert_eq!(failed, 0);
         assert!(!rekey_called);
         assert!(!edit_called);
+    }
+    fn ssh_test_entry(
+        name: &str,
+        folder: Option<&str>,
+        org_id: Option<&str>,
+        ssh: bool,
+    ) -> rbw::db::Entry {
+        let mut entry = make_entry(name, None, None, &[]).0;
+        entry.name = format!("ok:{name}");
+        entry.folder = folder.map(|f| format!("ok:{f}"));
+        entry.org_id = org_id.map(std::string::ToString::to_string);
+        if ssh {
+            entry.data = rbw::db::EntryData::SshKey {
+                private_key: None,
+                public_key: None,
+                fingerprint: None,
+            };
+        }
+        entry
+    }
+
+    #[test]
+    fn ssh_duplicate_matches_personal_ssh_name_and_folder() {
+        let entries = vec![
+            ssh_test_entry("key", Some("work"), None, true),
+            ssh_test_entry("loose", None, None, true),
+            ssh_test_entry("login-only", None, None, false),
+            ssh_test_entry("org-key", None, Some("org"), true),
+            rbw::db::Entry {
+                name: "undecryptable".to_string(),
+                ..ssh_test_entry("x", None, None, true)
+            },
+        ];
+        let dup = |name, folder| {
+            ssh_duplicate_exists_with(&entries, name, folder, mock_decrypt)
+        };
+        assert!(dup("key", Some("work")));
+        assert!(!dup("key", None));
+        assert!(!dup("key", Some("other")));
+        assert!(dup("loose", None));
+        assert!(!dup("loose", Some("work")));
+        assert!(!dup("login-only", None));
+        assert!(!dup("org-key", None));
+        assert!(!dup("undecryptable", None));
+    }
+
+    #[test]
+    fn ssh_import_file_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_ssh_private_key_file(dir.path())
+            .unwrap_err()
+            .to_string()
+            .contains("not a regular file"));
+
+        let big = dir.path().join("big");
+        std::fs::write(
+            &big,
+            vec![
+                b'a';
+                usize::try_from(rbw::sshkey::MAX_IMPORT_SIZE).unwrap() + 1
+            ],
+        )
+        .unwrap();
+        assert!(read_ssh_private_key_file(&big)
+            .unwrap_err()
+            .to_string()
+            .contains("larger than"));
+
+        let ok = dir.path().join("ok");
+        std::fs::write(&ok, "-----BEGIN OPENSSH PRIVATE KEY-----\n").unwrap();
+        assert!(read_ssh_private_key_file(&ok).is_ok());
+        assert!(
+            read_ssh_private_key_file(&dir.path().join("missing")).is_err()
+        );
     }
 }
