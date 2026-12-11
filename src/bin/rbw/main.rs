@@ -411,6 +411,50 @@ enum Ssh {
         #[arg(long, help = "Folder name to store the entry in")]
         folder: Option<String>,
     },
+    #[command(
+        about = "List SSH key entries (never prints private keys)",
+        long_about = "List SSH key entries (never prints private keys)\n\n\
+            Columns: name, folder, algorithm, bits, fingerprint, \
+            effective_timestamp (rotated_at, else creationDate, else \
+            revisionDate; `-` when absent)."
+    )]
+    List {
+        #[arg(long, help = "Output JSON instead of TSV")]
+        raw: bool,
+    },
+    #[command(
+        about = "Show non-sensitive details of an SSH key entry",
+        long_about = "Show non-sensitive details of an SSH key entry\n\n\
+            Never prints the private key or hidden custom fields. Use \
+            `rbw get --field private_key` to export a private key."
+    )]
+    Inspect {
+        #[arg(help = "Name or UUID of the SSH key entry", value_parser = commands::parse_needle)]
+        needle: commands::Needle,
+        #[arg(long, help = "Folder name to search in")]
+        folder: Option<String>,
+        #[arg(short, long, help = "Ignore case")]
+        ignorecase: bool,
+    },
+    #[command(
+        about = "Audit SSH key entries for weak keys and stale rotation",
+        long_about = "Audit SSH key entries for weak keys and stale rotation\n\n\
+            Flags ssh-dss, RSA < 3072 bits, and unparseable keys. With \
+            --max-age, also flags keys whose rotated_at (else creationDate, \
+            else revisionDate) is older than the given number of days. \
+            Exits 0 unless --strict is given."
+    )]
+    Audit {
+        #[arg(long, value_name = "DAYS", help = "Flag keys older than DAYS")]
+        max_age: Option<u64>,
+        #[arg(
+            long,
+            help = "Exit non-zero on weak/unparseable/stale keys or warnings"
+        )]
+        strict: bool,
+        #[arg(long, help = "Output JSON instead of TSV")]
+        raw: bool,
+    },
 }
 
 impl Ssh {
@@ -418,6 +462,9 @@ impl Ssh {
         match self {
             Self::Generate { .. } => "generate",
             Self::Import { .. } => "import",
+            Self::List { .. } => "list",
+            Self::Inspect { .. } => "inspect",
+            Self::Audit { .. } => "audit",
         }
         .to_string()
     }
@@ -624,6 +671,17 @@ fn run_ssh(ssh: Ssh) -> anyhow::Result<()> {
             comment.as_deref(),
             folder.as_deref(),
         ),
+        Ssh::List { raw } => commands::ssh_list(raw),
+        Ssh::Inspect {
+            needle,
+            folder,
+            ignorecase,
+        } => commands::ssh_inspect(&needle, folder.as_deref(), ignorecase),
+        Ssh::Audit {
+            max_age,
+            strict,
+            raw,
+        } => commands::ssh_audit(max_age, strict, raw),
     }
 }
 

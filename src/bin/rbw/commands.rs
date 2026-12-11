@@ -1985,6 +1985,527 @@ fn ssh_store(
     Ok(())
 }
 
+const ROTATED_AT_FIELD: &str = "rotated_at";
+
+/// Non-sensitive view of an `SSH Key` entry. Built without ever decrypting
+/// `private_key` or `FieldType::Hidden` values, so it cannot trigger a
+/// `reprompt = 1` prompt.
+#[derive(Debug, Clone)]
+struct SshKeyMeta {
+    id: String,
+    name: String,
+    folder: Option<String>,
+    public_key: Option<String>,
+    info: rbw::sshkey::PublicInfo,
+    rotated_at: Option<String>,
+    creation_date: Option<String>,
+    revision_date: Option<String>,
+}
+
+fn is_ssh_key(entry: &rbw::db::Entry) -> bool {
+    matches!(entry.data, rbw::db::EntryData::SshKey { .. })
+}
+
+fn ssh_key_meta_with<F>(
+    entry: &rbw::db::Entry,
+    decrypt: F,
+) -> Option<SshKeyMeta>
+where
+    F: Fn(&str, Option<&str>, Option<&str>) -> anyhow::Result<String>,
+{
+    let rbw::db::EntryData::SshKey { public_key, .. } = &entry.data else {
+        return None;
+    };
+    let name = match decrypt(
+        &entry.name,
+        entry.key.as_deref(),
+        entry.org_id.as_deref(),
+    ) {
+        Ok(name) => name,
+        Err(e) => {
+            log::warn!("skipping undecryptable entry {}: {e}", entry.id);
+            return None;
+        }
+    };
+    let folder = decrypt_optional_field_with(
+        "folder name",
+        entry.folder.as_deref(),
+        None,
+        None,
+        &decrypt,
+    );
+    let public_key = decrypt_optional_field_with(
+        "public key",
+        public_key.as_deref(),
+        entry.key.as_deref(),
+        entry.org_id.as_deref(),
+        &decrypt,
+    );
+    let rotated_at = entry
+        .fields
+        .iter()
+        .filter(|f| matches!(f.ty, None | Some(rbw::api::FieldType::Text)))
+        .find(|f| {
+            decrypt_optional_field_with(
+                "field name",
+                f.name.as_deref(),
+                entry.key.as_deref(),
+                entry.org_id.as_deref(),
+                &decrypt,
+            )
+            .as_deref()
+                == Some(ROTATED_AT_FIELD)
+        })
+        .and_then(|f| {
+            decrypt_optional_field_with(
+                "rotated_at",
+                f.value.as_deref(),
+                entry.key.as_deref(),
+                entry.org_id.as_deref(),
+                &decrypt,
+            )
+        });
+    let info = rbw::sshkey::inspect_public_key(public_key.as_deref());
+    Some(SshKeyMeta {
+        id: entry.id.clone(),
+        name,
+        folder,
+        public_key,
+        info,
+        rotated_at,
+        creation_date: entry.creation_date.clone(),
+        revision_date: entry.revision_date.clone(),
+    })
+}
+
+/// Metadata for every `SSH Key` entry, plus how many were skipped because
+/// they could not be decrypted.
+fn collect_ssh_metas_with<F>(
+    entries: &[rbw::db::Entry],
+    decrypt: F,
+) -> (Vec<SshKeyMeta>, usize)
+where
+    F: Fn(&str, Option<&str>, Option<&str>) -> anyhow::Result<String>,
+{
+    let mut skipped = 0;
+    let metas = entries
+        .iter()
+        .filter(|e| is_ssh_key(e))
+        .filter_map(|entry| {
+            let meta = ssh_key_meta_with(entry, &decrypt);
+            if meta.is_none() {
+                skipped += 1;
+            }
+            meta
+        })
+        .collect();
+    (metas, skipped)
+}
+
+/// Find a single `SSH Key` entry by name or UUID, ignoring every other
+/// entry type.
+fn find_ssh_entry(
+    db: &rbw::db::Db,
+    needle: &Needle,
+    folder: Option<&str>,
+    ignore_case: bool,
+) -> anyhow::Result<rbw::db::Entry> {
+    if matches!(needle, Needle::Uri(_)) {
+        anyhow::bail!("SSH keys are looked up by name or UUID, not by URL");
+    }
+    let ssh_entries: Vec<rbw::db::Entry> = db
+        .entries
+        .iter()
+        .filter(|e| is_ssh_key(e))
+        .cloned()
+        .collect();
+    let ciphers =
+        collect_search_ciphers_with(&ssh_entries, crate::actions::decrypt);
+    let (entry, _) =
+        find_entry_raw(&ciphers, needle, None, folder, ignore_case)?;
+    Ok(entry)
+}
+
+/// The timestamp used for age checks: `rotated_at`, then `creationDate`,
+/// then `revisionDate`, skipping malformed values with a warning.
+#[derive(Debug, Default, Eq, PartialEq)]
+struct EffectiveTimestamp {
+    raw: Option<String>,
+    secs: Option<i64>,
+    warnings: Vec<String>,
+}
+
+fn effective_timestamp(meta: &SshKeyMeta) -> EffectiveTimestamp {
+    let mut result = EffectiveTimestamp::default();
+    for (label, value) in [
+        ("rotated_at", &meta.rotated_at),
+        ("creationDate", &meta.creation_date),
+        ("revisionDate", &meta.revision_date),
+    ] {
+        let Some(raw) = value.as_deref().filter(|v| !v.trim().is_empty())
+        else {
+            continue;
+        };
+        if let Ok(secs) = rbw::timestamp::parse_rfc3339(raw) {
+            result.raw = Some(raw.to_string());
+            result.secs = Some(secs);
+            return result;
+        }
+        result.warnings.push(format!(
+            "malformed {label} timestamp {:?}",
+            rbw::sshkey::sanitize_comment(raw)
+        ));
+    }
+    result
+}
+
+fn one_line(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+fn dash_or<T: std::string::ToString>(v: Option<&T>) -> String {
+    v.map_or_else(|| "-".to_string(), std::string::ToString::to_string)
+}
+
+#[derive(serde::Serialize)]
+struct SshListRow<'a> {
+    id: &'a str,
+    name: &'a str,
+    folder: Option<&'a str>,
+    algorithm: &'a str,
+    bits: Option<u32>,
+    fingerprint: &'a str,
+    public_key: Option<&'a str>,
+    rotated_at: Option<&'a str>,
+    creation_date: Option<&'a str>,
+    revision_date: Option<&'a str>,
+}
+
+fn ssh_list_json(metas: &[SshKeyMeta]) -> anyhow::Result<String> {
+    let rows: Vec<SshListRow> = metas
+        .iter()
+        .map(|m| SshListRow {
+            id: &m.id,
+            name: &m.name,
+            folder: m.folder.as_deref(),
+            algorithm: &m.info.algorithm,
+            bits: m.info.bits,
+            fingerprint: &m.info.fingerprint,
+            public_key: m.public_key.as_deref(),
+            rotated_at: m.rotated_at.as_deref(),
+            creation_date: m.creation_date.as_deref(),
+            revision_date: m.revision_date.as_deref(),
+        })
+        .collect();
+    Ok(serde_json::to_string_pretty(&rows)?)
+}
+
+fn ssh_list_tsv(metas: &[SshKeyMeta]) -> Vec<String> {
+    metas
+        .iter()
+        .map(|m| {
+            [
+                one_line(&m.name),
+                one_line(m.folder.as_deref().unwrap_or("")),
+                m.info.algorithm.clone(),
+                dash_or(m.info.bits.as_ref()),
+                m.info.fingerprint.clone(),
+                effective_timestamp(m)
+                    .raw
+                    .map_or_else(|| "-".to_string(), |r| one_line(&r)),
+            ]
+            .join("\t")
+        })
+        .collect()
+}
+
+fn print_lines(lines: &[String]) -> anyhow::Result<()> {
+    for line in lines {
+        match writeln!(&mut std::io::stdout(), "{line}") {
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+                return Ok(());
+            }
+            res => res?,
+        }
+    }
+    Ok(())
+}
+
+pub fn ssh_list(raw: bool) -> anyhow::Result<()> {
+    unlock()?;
+    let db = load_db()?;
+    let (mut metas, _) =
+        collect_ssh_metas_with(&db.entries, crate::actions::decrypt);
+    metas.sort_by(|a, b| a.name.cmp(&b.name));
+    if raw {
+        println!("{}", ssh_list_json(&metas)?);
+    } else {
+        print_lines(&ssh_list_tsv(&metas))?;
+    }
+    Ok(())
+}
+
+pub fn ssh_inspect(
+    needle: &Needle,
+    folder: Option<&str>,
+    ignore_case: bool,
+) -> anyhow::Result<()> {
+    unlock()?;
+    let db = load_db()?;
+    let entry = find_ssh_entry(&db, needle, folder, ignore_case)?;
+    let meta = ssh_key_meta_with(&entry, crate::actions::decrypt)
+        .context("failed to decrypt SSH key entry")?;
+    let notes = decrypt_optional_field_with(
+        "notes",
+        entry.notes.as_deref(),
+        entry.key.as_deref(),
+        entry.org_id.as_deref(),
+        crate::actions::decrypt,
+    );
+    let fields: Vec<(String, Option<String>)> = entry
+        .fields
+        .iter()
+        .filter_map(|f| {
+            let name = decrypt_optional_field_with(
+                "field name",
+                f.name.as_deref(),
+                entry.key.as_deref(),
+                entry.org_id.as_deref(),
+                crate::actions::decrypt,
+            )?;
+            if f.ty == Some(rbw::api::FieldType::Hidden) {
+                return Some((name, None));
+            }
+            let value = decrypt_optional_field_with(
+                "field value",
+                f.value.as_deref(),
+                entry.key.as_deref(),
+                entry.org_id.as_deref(),
+                crate::actions::decrypt,
+            )
+            .unwrap_or_default();
+            Some((name, Some(value)))
+        })
+        .collect();
+    print_lines(&ssh_inspect_lines(&meta, notes.as_deref(), &fields))
+}
+
+fn ssh_inspect_lines(
+    meta: &SshKeyMeta,
+    notes: Option<&str>,
+    fields: &[(String, Option<String>)],
+) -> Vec<String> {
+    let mut lines = vec![
+        format!("Name: {}", one_line(&meta.name)),
+        format!(
+            "Folder: {}",
+            meta.folder
+                .as_deref()
+                .map_or_else(|| "-".to_string(), one_line)
+        ),
+        format!("Algorithm: {}", meta.info.algorithm),
+        format!("Bits: {}", dash_or(meta.info.bits.as_ref())),
+        format!("Fingerprint: {}", meta.info.fingerprint),
+        format!("Comment: {}", meta.info.comment),
+    ];
+    for (label, value) in [
+        ("Rotated at", &meta.rotated_at),
+        ("Created", &meta.creation_date),
+        ("Revised", &meta.revision_date),
+    ] {
+        if let Some(value) = value {
+            lines.push(format!("{label}: {}", one_line(value)));
+        }
+    }
+    lines.push(format!(
+        "Public key: {}",
+        meta.public_key
+            .as_deref()
+            .map_or_else(|| "-".to_string(), one_line)
+    ));
+    for (name, value) in fields {
+        lines.push(format!(
+            "{}: {}",
+            one_line(name),
+            value
+                .as_deref()
+                .map_or_else(|| "<hidden>".to_string(), one_line)
+        ));
+    }
+    if let Some(notes) = notes.filter(|n| !n.is_empty()) {
+        lines.push(String::new());
+        lines.push(notes.to_string());
+    }
+    lines
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct AuditResult {
+    statuses: Vec<&'static str>,
+    effective_timestamp: Option<String>,
+    age_days: Option<i64>,
+    warnings: Vec<String>,
+}
+
+impl AuditResult {
+    fn has_problem(&self) -> bool {
+        self.statuses != ["ok"] || !self.warnings.is_empty()
+    }
+}
+
+fn audit_key(
+    meta: &SshKeyMeta,
+    max_age_days: Option<u64>,
+    now_secs: i64,
+) -> AuditResult {
+    let effective = effective_timestamp(meta);
+    let mut warnings = effective.warnings;
+    let mut statuses = Vec::new();
+    if meta.info.health != rbw::sshkey::Health::Ok {
+        statuses.push(meta.info.health.as_str());
+    }
+    let age_secs = effective.secs.map(|secs| (now_secs - secs).max(0));
+    if let Some(max) = max_age_days {
+        match age_secs {
+            Some(age) => {
+                let limit = i64::try_from(max)
+                    .unwrap_or(i64::MAX)
+                    .saturating_mul(86_400);
+                if age > limit {
+                    statuses.push("stale");
+                }
+            }
+            None => warnings.push(
+                "no usable timestamp to check --max-age against; \
+                 run `rbw sync` to fetch item dates"
+                    .to_string(),
+            ),
+        }
+    }
+    if statuses.is_empty() {
+        statuses.push("ok");
+    }
+    AuditResult {
+        statuses,
+        effective_timestamp: effective.raw,
+        age_days: age_secs.map(|a| a / 86_400),
+        warnings,
+    }
+}
+
+#[derive(serde::Serialize)]
+struct AuditRow<'a> {
+    id: &'a str,
+    name: &'a str,
+    folder: Option<&'a str>,
+    algorithm: &'a str,
+    bits: Option<u32>,
+    fingerprint: &'a str,
+    status: &'a [&'static str],
+    rotated_at: Option<&'a str>,
+    creation_date: Option<&'a str>,
+    revision_date: Option<&'a str>,
+    effective_timestamp: Option<&'a str>,
+    age_days: Option<i64>,
+    warnings: &'a [String],
+}
+
+fn audit_json(rows: &[(SshKeyMeta, AuditResult)]) -> anyhow::Result<String> {
+    let rows: Vec<AuditRow> = rows
+        .iter()
+        .map(|(m, r)| AuditRow {
+            id: &m.id,
+            name: &m.name,
+            folder: m.folder.as_deref(),
+            algorithm: &m.info.algorithm,
+            bits: m.info.bits,
+            fingerprint: &m.info.fingerprint,
+            status: &r.statuses,
+            rotated_at: m.rotated_at.as_deref(),
+            creation_date: m.creation_date.as_deref(),
+            revision_date: m.revision_date.as_deref(),
+            effective_timestamp: r.effective_timestamp.as_deref(),
+            age_days: r.age_days,
+            warnings: &r.warnings,
+        })
+        .collect();
+    Ok(serde_json::to_string_pretty(&rows)?)
+}
+
+fn audit_tsv(rows: &[(SshKeyMeta, AuditResult)]) -> Vec<String> {
+    rows.iter()
+        .map(|(m, r)| {
+            [
+                one_line(&m.name),
+                one_line(m.folder.as_deref().unwrap_or("")),
+                m.info.algorithm.clone(),
+                dash_or(m.info.bits.as_ref()),
+                r.statuses.join(","),
+                r.effective_timestamp
+                    .as_deref()
+                    .map_or_else(|| "-".to_string(), one_line),
+                dash_or(r.age_days.as_ref()),
+            ]
+            .join("\t")
+        })
+        .collect()
+}
+
+/// Whether `--strict` should fail the run.
+fn audit_should_fail(
+    rows: &[(SshKeyMeta, AuditResult)],
+    skipped: usize,
+) -> bool {
+    skipped > 0 || rows.iter().any(|(_, r)| r.has_problem())
+}
+
+pub fn ssh_audit(
+    max_age_days: Option<u64>,
+    strict: bool,
+    raw: bool,
+) -> anyhow::Result<()> {
+    unlock()?;
+    let db = load_db()?;
+    let (mut metas, skipped) =
+        collect_ssh_metas_with(&db.entries, crate::actions::decrypt);
+    metas.sort_by(|a, b| a.name.cmp(&b.name));
+    let now = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .context("system time is before unix epoch")?
+            .as_secs(),
+    )?;
+    let rows: Vec<(SshKeyMeta, AuditResult)> = metas
+        .into_iter()
+        .map(|m| {
+            let r = audit_key(&m, max_age_days, now);
+            (m, r)
+        })
+        .collect();
+    for (m, r) in &rows {
+        for w in &r.warnings {
+            eprintln!("warning: {}: {w}", one_line(&m.name));
+        }
+    }
+    if skipped > 0 {
+        eprintln!(
+            "warning: skipped {skipped} undecryptable SSH key entr{}",
+            if skipped == 1 { "y" } else { "ies" }
+        );
+    }
+    if raw {
+        println!("{}", audit_json(&rows)?);
+    } else {
+        print_lines(&audit_tsv(&rows))?;
+    }
+    if strict && audit_should_fail(&rows, skipped) {
+        anyhow::bail!("SSH key audit found problems (--strict)");
+    }
+    Ok(())
+}
+
 pub fn edit(
     name: Needle,
     username: Option<&str>,
@@ -4904,5 +5425,238 @@ mod test {
         assert!(
             read_ssh_private_key_file(&dir.path().join("missing")).is_err()
         );
+    }
+
+    const NOW: i64 = 1_709_210_096; // 2024-02-29T12:34:56Z
+
+    fn ssh_entry(
+        id: &str,
+        name: &str,
+        public_key: Option<&str>,
+        reprompt: bool,
+    ) -> rbw::db::Entry {
+        let mut entry = make_raw_entry(
+            id,
+            name,
+            None,
+            vec![
+                ("ok:rotated_at", Some("ok:2024-02-29T12:34:56Z")),
+                ("ok:token", Some("HIDDEN-CIPHER")),
+            ],
+        );
+        entry.fields[0].ty = Some(rbw::api::FieldType::Text);
+        entry.fields[1].ty = Some(rbw::api::FieldType::Hidden);
+        entry.data = rbw::db::EntryData::SshKey {
+            private_key: Some("PRIVATE-CIPHER".to_string()),
+            public_key: public_key.map(|k| format!("ok:{k}")),
+            fingerprint: None,
+        };
+        if reprompt {
+            entry.master_password_reprompt =
+                rbw::api::CipherRepromptType::Password;
+        }
+        entry
+    }
+
+    fn ed25519_line(comment: &str) -> String {
+        let key =
+            rbw::sshkey::generate(rbw::sshkey::Algorithm::Ed25519, None, "")
+                .unwrap();
+        rbw::sshkey::key_material(&key, Some(comment))
+            .unwrap()
+            .public_key
+    }
+
+    fn meta(
+        rotated: Option<&str>,
+        created: Option<&str>,
+        revised: Option<&str>,
+    ) -> SshKeyMeta {
+        SshKeyMeta {
+            id: "id".to_string(),
+            name: "k".to_string(),
+            folder: None,
+            public_key: None,
+            info: rbw::sshkey::inspect_public_key(Some(&ed25519_line(""))),
+            rotated_at: rotated.map(str::to_string),
+            creation_date: created.map(str::to_string),
+            revision_date: revised.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn effective_timestamp_fallback_order() {
+        let m = meta(
+            Some("2024-01-01T00:00:00Z"),
+            Some("2023-01-01T00:00:00Z"),
+            Some("2022-01-01T00:00:00Z"),
+        );
+        assert_eq!(
+            effective_timestamp(&m).raw.as_deref(),
+            Some("2024-01-01T00:00:00Z")
+        );
+        let m = meta(
+            None,
+            Some("2023-01-01T00:00:00.1234567Z"),
+            Some("2022-01-01T00:00:00Z"),
+        );
+        assert_eq!(
+            effective_timestamp(&m).raw.as_deref(),
+            Some("2023-01-01T00:00:00.1234567Z")
+        );
+        let m = meta(None, None, Some("2022-01-01T00:00:00+02:00"));
+        let e = effective_timestamp(&m);
+        assert_eq!(e.raw.as_deref(), Some("2022-01-01T00:00:00+02:00"));
+        assert_eq!(e.warnings, Vec::<String>::new());
+        assert_eq!(effective_timestamp(&meta(None, None, None)).secs, None);
+    }
+
+    #[test]
+    fn malformed_rotated_at_warns_and_falls_back() {
+        let m =
+            meta(Some("last tuesday"), Some("2023-01-01T00:00:00Z"), None);
+        let e = effective_timestamp(&m);
+        assert_eq!(e.raw.as_deref(), Some("2023-01-01T00:00:00Z"));
+        assert_eq!(e.warnings.len(), 1);
+        assert!(e.warnings[0].contains("rotated_at"));
+        let r = audit_key(&m, None, NOW);
+        assert!(r.has_problem());
+    }
+
+    #[test]
+    fn audit_max_age_boundary_and_missing_timestamp() {
+        // exactly 10 days old: not stale; one second more: stale
+        let ten_days = "2024-02-19T12:34:56Z";
+        let r = audit_key(&meta(Some(ten_days), None, None), Some(10), NOW);
+        assert_eq!(r.statuses, ["ok"]);
+        assert_eq!(r.age_days, Some(10));
+        let r = audit_key(
+            &meta(Some("2024-02-19T12:34:55Z"), None, None),
+            Some(10),
+            NOW,
+        );
+        assert_eq!(r.statuses, ["stale"]);
+        // future timestamps count as age 0
+        let r = audit_key(
+            &meta(Some("2030-01-01T00:00:00Z"), None, None),
+            Some(1),
+            NOW,
+        );
+        assert_eq!(r.age_days, Some(0));
+        assert_eq!(r.statuses, ["ok"]);
+        // missing timestamps only warn when --max-age is used
+        let none = meta(None, None, None);
+        assert_eq!(
+            audit_key(&none, None, NOW).warnings,
+            Vec::<String>::new()
+        );
+        let r = audit_key(&none, Some(30), NOW);
+        assert!(r.warnings[0].contains("rbw sync"));
+        assert!(r.has_problem());
+    }
+
+    #[test]
+    fn weak_and_unparseable_keys_are_flagged() {
+        let mut m = meta(Some("2024-02-29T00:00:00Z"), None, None);
+        m.info = rbw::sshkey::PublicInfo::unknown();
+        let r = audit_key(&m, None, NOW);
+        assert_eq!(r.statuses, ["unparseable"]);
+        m.info = rbw::sshkey::PublicInfo {
+            algorithm: "ssh-rsa".to_string(),
+            bits: Some(2048),
+            fingerprint: "SHA256:x".to_string(),
+            comment: String::new(),
+            health: rbw::sshkey::Health::Weak,
+        };
+        let r = audit_key(&m, Some(1), NOW + 5 * 86_400);
+        assert_eq!(r.statuses, ["weak", "stale"]);
+    }
+
+    #[test]
+    fn strict_exit_conditions() {
+        let healthy = meta(Some("2024-02-29T00:00:00Z"), None, None);
+        let rows = vec![(healthy.clone(), audit_key(&healthy, None, NOW))];
+        assert!(!audit_should_fail(&rows, 0));
+        assert!(audit_should_fail(&rows, 1)); // skipped undecryptable entry
+        let mut weak = healthy;
+        weak.info = rbw::sshkey::PublicInfo::unknown();
+        let rows = vec![(weak.clone(), audit_key(&weak, None, NOW))];
+        assert!(audit_should_fail(&rows, 0));
+        let nots = meta(None, None, None);
+        let rows = vec![(nots.clone(), audit_key(&nots, Some(5), NOW))];
+        assert!(audit_should_fail(&rows, 0));
+        let rows = vec![(nots.clone(), audit_key(&nots, None, NOW))];
+        assert!(!audit_should_fail(&rows, 0));
+    }
+
+    #[test]
+    fn metadata_path_never_decrypts_secrets_even_with_reprompt() {
+        let line = ed25519_line("me@host");
+        let entry = ssh_entry("id1", "ok:deploy", Some(&line), true);
+        let seen = std::cell::RefCell::new(Vec::new());
+        let decrypt = |v: &str, k: Option<&str>, o: Option<&str>| {
+            seen.borrow_mut().push(v.to_string());
+            mock_decrypt(v, k, o)
+        };
+        let (metas, skipped) =
+            collect_ssh_metas_with(std::slice::from_ref(&entry), decrypt);
+        assert_eq!(skipped, 0);
+        let seen = seen.borrow();
+        assert!(!seen.iter().any(|v| v == "PRIVATE-CIPHER"));
+        assert!(!seen.iter().any(|v| v == "HIDDEN-CIPHER"));
+        let m = &metas[0];
+        assert_eq!(m.name, "deploy");
+        assert_eq!(m.info.algorithm, "ssh-ed25519");
+        assert_eq!(m.rotated_at.as_deref(), Some("2024-02-29T12:34:56Z"));
+
+        let json = ssh_list_json(&metas).unwrap();
+        assert!(!json.contains("private_key"));
+        assert!(!json.contains("PRIVATE"));
+        let rows = vec![(m.clone(), audit_key(m, Some(1), NOW))];
+        assert!(!audit_json(&rows).unwrap().contains("private"));
+        let inspect = ssh_inspect_lines(
+            m,
+            Some("note"),
+            &[
+                ("rotated_at".to_string(), Some("x".to_string())),
+                ("token".to_string(), None),
+            ],
+        )
+        .join("\n");
+        assert!(inspect.contains("token: <hidden>"));
+        assert!(!inspect.contains("HIDDEN-CIPHER"));
+        assert!(inspect.contains("Comment: me@host"));
+        assert!(!inspect.contains("PRIVATE"));
+    }
+
+    #[test]
+    fn corrupt_public_key_uses_sentinels_and_undecryptable_is_skipped() {
+        let bad = ssh_entry("id2", "ok:broken", Some("not a key"), false);
+        let missing = ssh_entry("id3", "ok:missing", None, false);
+        let undecryptable = ssh_entry("id4", "garbage", None, false);
+        let login = make_raw_entry("id5", "ok:login", None, vec![]);
+        let (metas, skipped) = collect_ssh_metas_with(
+            &[bad, missing, undecryptable, login],
+            mock_decrypt,
+        );
+        assert_eq!(skipped, 1);
+        assert_eq!(metas.len(), 2);
+        for m in &metas {
+            assert_eq!(m.info.algorithm, "unknown");
+        }
+        let tsv = ssh_list_tsv(&metas);
+        assert_eq!(tsv[0], "broken\t\tunknown\t-\t-\t2024-02-29T12:34:56Z");
+        let json = ssh_list_json(&metas).unwrap();
+        assert!(json.contains("\"bits\": null"));
+    }
+
+    #[test]
+    fn tsv_rows_stay_on_one_line() {
+        let mut m = meta(None, None, None);
+        m.name = "a\tb\nc".to_string();
+        let row = &ssh_list_tsv(&[m])[0];
+        assert_eq!(row.matches('\t').count(), 5);
+        assert!(!row.contains('\n'));
+        assert!(row.ends_with("\t-"));
     }
 }
