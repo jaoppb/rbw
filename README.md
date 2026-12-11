@@ -156,6 +156,148 @@ export SSH_AUTH_SOCK="$XDG_RUNTIME_DIR/rbw/ssh-agent-socket"
 If you're using a profile, the socket will be located at
 `"XDG_RUNTIME_DIR/rbw-<profile>/ssh-agent-socket"`.
 
+The agent serves the `SSH Key` items of your vault and signs with these
+algorithms:
+
+* `ssh-mldsa44-ed25519` (post-quantum hybrid, requires OpenSSH 10.6p2 or
+  newer)
+* `ssh-ed25519`
+* `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, and `ecdsa-sha2-nistp521`
+* RSA (`rsa-sha2-512`, `rsa-sha2-256`, and legacy `ssh-rsa`)
+
+The agent is vault-backed and read-only: it only answers requests to list
+identities and to sign. Keys are never loaded at runtime, so `ssh-add`,
+`ssh-add -d`, and `ssh-add -D` do not work (the agent replies with a failure
+and keeps the connection open). Add and remove keys in the vault instead (see
+below). Keys the agent cannot use (`ssh-dss`, `sk-*` hardware keys,
+certificates, and entries that cannot be parsed) are skipped with a warning
+in the agent log.
+
+Because the agent signs with the vault item's private key, it honors the
+same protections as the rest of `rbw`:
+
+* Items with Bitwarden's `Master password reprompt` enabled ask for your
+  master password before every signature, so you can gate sensitive keys
+  by turning it on for the item in a Bitwarden client.
+* The unlocked keys are forgotten after `lock_timeout` seconds (see
+  [Configuration](#configuration)), after which signing requires unlocking
+  again.
+
+### SSH key management
+
+`rbw ssh` creates and maintains `SSH Key` vault items, so the web UI is not
+needed. Run `rbw ssh <command> --help` for all options. None of these
+commands print private keys to stdout.
+
+| Command | Purpose |
+| --- | --- |
+| `rbw ssh generate <name>` | Generate a key and store it |
+| `rbw ssh import <name> <path>` | Store an existing OpenSSH private key |
+| `rbw ssh list` | List SSH key items |
+| `rbw ssh inspect <name>` | Show non-sensitive details of one item |
+| `rbw ssh audit` | Flag weak keys and keys that are due for rotation |
+| `rbw ssh rotate <name>` | Replace the key of an item in place |
+
+The existing `rbw` commands keep working on `SSH Key` items: `rbw list` lists
+them, `rbw get <name>` prints the public key, `rbw get <name> --field
+private_key` (or `--raw`) explicitly exports the private key, and `rbw rm
+<name>` removes an item. There is no `rbw ssh rm`.
+
+#### Generate and import
+
+```sh
+rbw ssh generate github --algorithm ed25519 --comment me@example.com
+rbw ssh import work ~/.ssh/id_work --folder ssh
+```
+
+`generate` takes `--algorithm` (`mldsa44-ed25519`, `ed25519`, `ecdsa-p256`,
+`ecdsa-p384`, `ecdsa-p521`, or `rsa`), `--bits` (RSA only, default `4096`,
+minimum `3072`), `--comment`, and `--folder`. Both commands print only the
+public key line to stdout, so you can pipe it to where it needs to be
+deployed.
+
+**The default algorithm is `ssh-mldsa44-ed25519`.** It requires OpenSSH
+10.6p2 or newer on both the client and the server. GitHub, other hosted
+forges, and older servers reject it, so pass `--algorithm ed25519` for those.
+`generate` prints a note about this on stderr when you rely on the default.
+
+`import` reads an unencrypted or passphrase-protected OpenSSH private key.
+Passphrases are asked for through `pinentry`, and the key is stored
+unencrypted inside the end-to-end encrypted vault item. `ssh-dss`, `sk-*`
+hardware keys, and certificates are rejected, and RSA keys below 3072 bits
+are imported with a warning. `--comment` overrides the key's comment.
+
+Both commands create items in your personal vault only (there is no `--org`
+or `--collection`), and refuse to create a second item with the same name
+and folder.
+
+#### List, inspect, and audit
+
+`list` and `inspect` only decrypt non-sensitive metadata, so they never ask
+for a master password reprompt, even for items that have it enabled, and
+they never show private keys or hidden custom fields (shown as
+`<hidden>` by `inspect`).
+
+* `rbw ssh list` prints tab-separated `name`, `folder`, `algorithm`, `bits`,
+  `fingerprint`, and a timestamp (`rotated_at`, else the creation date, else
+  the revision date, or `-`). `--raw` prints JSON with more fields.
+* `rbw ssh inspect <name>` prints the name, folder, algorithm, bits,
+  fingerprint, comment, dates, public key, custom fields, and notes. Use `-i`
+  to ignore case and `--folder` to narrow the search.
+* `rbw ssh audit` prints `name`, `folder`, `algorithm`, `bits`, a status,
+  the timestamp used, and its age in days. The status is `ok`, `weak` (RSA
+  below 3072 bits), `legacy` (`ssh-dss`), `unparseable`, or `stale`
+  (comma-separated when several apply). `--max-age <days>` marks keys older
+  than that as `stale`, and `--raw` prints JSON.
+
+`audit` exits `0` even when it finds problems, so it can be used for
+reporting. With `--strict` it exits non-zero when a key is weak, legacy,
+unparseable, or stale, when a timestamp is malformed or missing (while
+`--max-age` is given), or when an entry could not be decrypted.
+
+```sh
+rbw ssh audit --max-age 365 --strict
+```
+
+#### Rotate
+
+```sh
+rbw ssh rotate github --algorithm ed25519
+```
+
+`rotate` replaces the private key, public key, and fingerprint of an
+existing item in place, on a personal or an organization item, and prints the
+new public key. The folder, organization, collections, favorite, master
+password reprompt, custom fields (hidden ones stay encrypted as they are),
+and notes are kept. It also:
+
+* appends a line with the date and the old fingerprint to the notes, and sets
+  a `rotated_at` custom field (UTC, RFC 3339), which `list` and `audit` use.
+* keeps the algorithm, the RSA size (at least 3072 bits), and the comment of
+  the old key. RSA keys below 3072 bits become 4096 bits, and `ssh-dss` or
+  unparseable keys need an explicit `--algorithm`. `--bits` and `--comment`
+  override the old values.
+* asks for confirmation on a terminal. Without one (scripts) it refuses to
+  run unless you pass `--yes`.
+* asks for your master password first if the item has reprompt enabled.
+* syncs before and after the confirmation and aborts if the item changed in
+  the meantime.
+
+The old private key is not kept. Deploy the new public key to your servers
+before you remove the old one, because `rbw-agent` signs with the new key
+from then on. If the sync
+after the update fails, the new public key is still printed: run `rbw sync`
+and do not run `rotate` again.
+
+#### Not supported
+
+* OpenSSH certificates (`-cert` key types), `sk-*` hardware keys, and
+  `ssh-dss` signing, generating, or importing.
+* `ssh-add` identity management on `rbw-agent`.
+* Creating SSH key items in an organization or collection with `generate` or
+  `import`.
+* `rbw ssh rm` (use `rbw rm`).
+
 ### 2FA support
 
 `rbw` supports the following 2FA mechanisms :
