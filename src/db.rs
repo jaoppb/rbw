@@ -19,6 +19,14 @@ pub struct Entry {
     pub history: Vec<HistoryEntry>,
     pub key: Option<String>,
     pub master_password_reprompt: crate::api::CipherRepromptType,
+    #[serde(default)]
+    pub favorite: Option<bool>,
+    #[serde(default)]
+    pub collection_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub creation_date: Option<String>,
+    #[serde(default)]
+    pub revision_date: Option<String>,
 }
 
 impl Entry {

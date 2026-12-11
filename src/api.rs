@@ -428,6 +428,14 @@ struct SyncResCipher {
     key: Option<String>,
     #[serde(rename = "Reprompt", alias = "reprompt")]
     reprompt: CipherRepromptType,
+    #[serde(rename = "Favorite", alias = "favorite", default)]
+    favorite: Option<bool>,
+    #[serde(rename = "CollectionIds", alias = "collectionIds", default)]
+    collection_ids: Option<Vec<String>>,
+    #[serde(rename = "CreationDate", alias = "creationDate", default)]
+    creation_date: Option<String>,
+    #[serde(rename = "RevisionDate", alias = "revisionDate", default)]
+    revision_date: Option<String>,
 }
 
 impl SyncResCipher {
@@ -493,6 +501,10 @@ impl SyncResCipher {
             history,
             key: self.key.clone(),
             master_password_reprompt: self.reprompt,
+            favorite: self.favorite,
+            collection_ids: self.collection_ids.clone(),
+            creation_date: self.creation_date.clone(),
+            revision_date: self.revision_date.clone(),
         })
     }
 
@@ -669,7 +681,22 @@ struct CipherSshKey {
     private_key: Option<String>,
     #[serde(rename = "PublicKey", alias = "publicKey")]
     public_key: Option<String>,
-    #[serde(rename = "Fingerprint", alias = "keyFingerprint")]
+    #[serde(
+        rename = "Fingerprint",
+        alias = "keyFingerprint",
+        alias = "KeyFingerprint"
+    )]
+    fingerprint: Option<String>,
+}
+
+// Write-side payload for `SshKey` ciphers: the API expects camelCase.
+#[derive(serde::Serialize, Debug, Clone)]
+struct CipherSshKeyReq {
+    #[serde(rename = "privateKey")]
+    private_key: Option<String>,
+    #[serde(rename = "publicKey")]
+    public_key: Option<String>,
+    #[serde(rename = "keyFingerprint")]
     fingerprint: Option<String>,
 }
 
@@ -769,11 +796,18 @@ struct CiphersPostReq {
     #[serde(rename = "secureNote")]
     secure_note: Option<CipherSecureNote>,
     #[serde(rename = "sshKey")]
-    ssh_key: Option<CipherSshKey>,
+    ssh_key: Option<CipherSshKeyReq>,
     #[serde(rename = "encryptedFor")]
     encrypted_for: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     key: Option<String>,
+    reprompt: CipherRepromptType,
+    favorite: Option<bool>,
+    #[serde(
+        rename = "collectionIds",
+        skip_serializing_if = "Option::is_none"
+    )]
+    collection_ids: Option<Vec<String>>,
 }
 
 #[derive(serde::Serialize, Debug)]
@@ -793,13 +827,20 @@ struct CiphersPutReq {
     #[serde(rename = "secureNote")]
     secure_note: Option<CipherSecureNote>,
     #[serde(rename = "sshKey")]
-    ssh_key: Option<CipherSshKey>,
+    ssh_key: Option<CipherSshKeyReq>,
     #[serde(rename = "passwordHistory")]
     password_history: Vec<CiphersPutReqHistory>,
     #[serde(rename = "encryptedFor")]
     encrypted_for: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     key: Option<String>,
+    reprompt: CipherRepromptType,
+    favorite: Option<bool>,
+    #[serde(
+        rename = "collectionIds",
+        skip_serializing_if = "Option::is_none"
+    )]
+    collection_ids: Option<Vec<String>>,
 }
 
 #[derive(serde::Serialize, Debug)]
@@ -860,7 +901,7 @@ impl Client {
         }
     }
 
-    async fn reqwest_client(&self) -> Result<reqwest::Client> {
+    fn default_headers() -> axum::http::HeaderMap {
         let mut default_headers = axum::http::HeaderMap::new();
         default_headers.insert(
             "Bitwarden-Client-Name",
@@ -877,11 +918,17 @@ impl Client {
             axum::http::HeaderValue::from_str(&DEVICE_TYPE.to_string())
                 .unwrap(),
         );
-        let user_agent = format!(
-            "{}/{}",
-            env!("CARGO_PKG_NAME"),
-            env!("CARGO_PKG_VERSION")
-        );
+        default_headers
+    }
+
+    fn user_agent() -> String {
+        format!("{}/{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
+    }
+
+    async fn reqwest_client(&self) -> Result<reqwest::Client> {
+        let mut builder = reqwest::Client::builder()
+            .user_agent(Self::user_agent())
+            .default_headers(Self::default_headers());
         if let Some(client_cert_path) = self.client_cert_path.as_ref() {
             let mut buf = Vec::new();
             let mut f = tokio::fs::File::open(client_cert_path)
@@ -898,19 +945,33 @@ impl Client {
             })?;
             let pem = reqwest::Identity::from_pem(&buf)
                 .map_err(|e| Error::CreateReqwestClient { source: e })?;
-            Ok(reqwest::Client::builder()
-                .user_agent(user_agent)
-                .identity(pem)
-                .default_headers(default_headers)
-                .build()
-                .map_err(|e| Error::CreateReqwestClient { source: e })?)
-        } else {
-            Ok(reqwest::Client::builder()
-                .user_agent(user_agent)
-                .default_headers(default_headers)
-                .build()
-                .map_err(|e| Error::CreateReqwestClient { source: e })?)
+            builder = builder.identity(pem);
         }
+        builder
+            .build()
+            .map_err(|e| Error::CreateReqwestClient { source: e })
+    }
+
+    // blocking counterpart of `reqwest_client`, sharing mTLS, User-Agent and
+    // Bitwarden-* headers
+    fn blocking_client(&self) -> Result<reqwest::blocking::Client> {
+        let mut builder = reqwest::blocking::Client::builder()
+            .user_agent(Self::user_agent())
+            .default_headers(Self::default_headers());
+        if let Some(client_cert_path) = self.client_cert_path.as_ref() {
+            let buf = std::fs::read(client_cert_path).map_err(|e| {
+                Error::LoadClientCert {
+                    source: e,
+                    file: client_cert_path.clone(),
+                }
+            })?;
+            let pem = reqwest::Identity::from_pem(&buf)
+                .map_err(|e| Error::CreateReqwestClient { source: e })?;
+            builder = builder.identity(pem);
+        }
+        builder
+            .build()
+            .map_err(|e| Error::CreateReqwestClient { source: e })
     }
 
     pub async fn prelogin(
@@ -1224,7 +1285,7 @@ impl Client {
     ) -> Result<()> {
         let payloads = entry_data_payloads(cipher.data);
         let req = CiphersPostReq {
-            ty: 1,
+            ty: entry_data_type(cipher.data),
             folder_id: cipher.folder_id.map(std::string::ToString::to_string),
             name: cipher.name.to_string(),
             notes: cipher.notes.map(std::string::ToString::to_string),
@@ -1235,8 +1296,11 @@ impl Client {
             ssh_key: payloads.ssh_key,
             encrypted_for: encrypted_for.to_string(),
             key: cipher.key.map(std::string::ToString::to_string),
+            reprompt: cipher.reprompt,
+            favorite: cipher.favorite,
+            collection_ids: cipher.collection_ids.map(<[String]>::to_vec),
         };
-        let client = reqwest::blocking::Client::new();
+        let client = self.blocking_client()?;
         let res = client
             .post(self.api_url("/ciphers"))
             .header("Authorization", format!("Bearer {access_token}"))
@@ -1244,7 +1308,9 @@ impl Client {
             .send()
             .map_err(|source| Error::Reqwest { source })?;
         match res.status() {
-            reqwest::StatusCode::OK => Ok(()),
+            reqwest::StatusCode::OK
+            | reqwest::StatusCode::CREATED
+            | reqwest::StatusCode::NO_CONTENT => Ok(()),
             reqwest::StatusCode::UNAUTHORIZED => {
                 Err(Error::RequestUnauthorized)
             }
@@ -1262,13 +1328,7 @@ impl Client {
     ) -> Result<()> {
         let payloads = entry_data_payloads(cipher.data);
         let req = CiphersPutReq {
-            ty: match cipher.data {
-                crate::db::EntryData::Login { .. } => 1,
-                crate::db::EntryData::SecureNote => 2,
-                crate::db::EntryData::Card { .. } => 3,
-                crate::db::EntryData::Identity { .. } => 4,
-                crate::db::EntryData::SshKey { .. } => 5,
-            },
+            ty: entry_data_type(cipher.data),
             folder_id: cipher
                 .folder_uuid
                 .map(std::string::ToString::to_string),
@@ -1302,8 +1362,11 @@ impl Client {
                 .collect(),
             encrypted_for: encrypted_for.to_string(),
             key: cipher.key.map(std::string::ToString::to_string),
+            reprompt: cipher.reprompt,
+            favorite: cipher.favorite,
+            collection_ids: cipher.collection_ids.map(<[String]>::to_vec),
         };
-        let client = reqwest::blocking::Client::new();
+        let client = self.blocking_client()?;
         let res = client
             .put(self.api_url(&format!("/ciphers/{}", cipher.id)))
             .header("Authorization", format!("Bearer {access_token}"))
@@ -1311,7 +1374,9 @@ impl Client {
             .send()
             .map_err(|source| Error::Reqwest { source })?;
         match res.status() {
-            reqwest::StatusCode::OK => Ok(()),
+            reqwest::StatusCode::OK
+            | reqwest::StatusCode::CREATED
+            | reqwest::StatusCode::NO_CONTENT => Ok(()),
             reqwest::StatusCode::UNAUTHORIZED => {
                 Err(Error::RequestUnauthorized)
             }
@@ -1322,7 +1387,7 @@ impl Client {
     }
 
     pub fn remove(&self, access_token: &str, id: &str) -> Result<()> {
-        let client = reqwest::blocking::Client::new();
+        let client = self.blocking_client()?;
         let res = client
             .delete(self.api_url(&format!("/ciphers/{id}")))
             .header("Authorization", format!("Bearer {access_token}"))
@@ -1343,7 +1408,7 @@ impl Client {
         &self,
         access_token: &str,
     ) -> Result<Vec<(String, String)>> {
-        let client = reqwest::blocking::Client::new();
+        let client = self.blocking_client()?;
         let res = client
             .get(self.api_url("/folders"))
             .header("Authorization", format!("Bearer {access_token}"))
@@ -1375,7 +1440,7 @@ impl Client {
         let req = FoldersPostReq {
             name: name.to_string(),
         };
-        let client = reqwest::blocking::Client::new();
+        let client = self.blocking_client()?;
         let res = client
             .post(self.api_url("/folders"))
             .header("Authorization", format!("Bearer {access_token}"))
@@ -1405,7 +1470,7 @@ impl Client {
             client_id: "cli".to_string(),
             refresh_token: refresh_token.to_string(),
         };
-        let client = reqwest::blocking::Client::new();
+        let client = self.blocking_client()?;
         let res = client
             .post(self.identity_url("/connect/token"))
             .form(&connect_req)
@@ -1567,6 +1632,9 @@ pub struct CipherAdd<'a> {
     pub notes: Option<&'a str>,
     pub folder_id: Option<&'a str>,
     pub key: Option<&'a str>,
+    pub reprompt: CipherRepromptType,
+    pub favorite: Option<bool>,
+    pub collection_ids: Option<&'a [String]>,
 }
 
 pub struct CipherEdit<'a> {
@@ -1579,6 +1647,9 @@ pub struct CipherEdit<'a> {
     pub folder_uuid: Option<&'a str>,
     pub history: &'a [crate::db::HistoryEntry],
     pub key: Option<&'a str>,
+    pub reprompt: CipherRepromptType,
+    pub favorite: Option<bool>,
+    pub collection_ids: Option<&'a [String]>,
 }
 
 #[derive(Default)]
@@ -1587,7 +1658,17 @@ struct CipherPayloads {
     card: Option<CipherCard>,
     identity: Option<CipherIdentity>,
     secure_note: Option<CipherSecureNote>,
-    ssh_key: Option<CipherSshKey>,
+    ssh_key: Option<CipherSshKeyReq>,
+}
+
+const fn entry_data_type(data: &crate::db::EntryData) -> u32 {
+    match data {
+        crate::db::EntryData::Login { .. } => 1,
+        crate::db::EntryData::SecureNote => 2,
+        crate::db::EntryData::Card { .. } => 3,
+        crate::db::EntryData::Identity { .. } => 4,
+        crate::db::EntryData::SshKey { .. } => 5,
+    }
 }
 
 fn entry_data_payloads(data: &crate::db::EntryData) -> CipherPayloads {
@@ -1682,7 +1763,7 @@ fn entry_data_payloads(data: &crate::db::EntryData) -> CipherPayloads {
             public_key,
             fingerprint,
         } => {
-            payloads.ssh_key = Some(CipherSshKey {
+            payloads.ssh_key = Some(CipherSshKeyReq {
                 private_key: private_key.clone(),
                 public_key: public_key.clone(),
                 fingerprint: fingerprint.clone(),
@@ -1791,6 +1872,9 @@ mod tests {
             ssh_key: None,
             encrypted_for: "user-uuid-1".to_string(),
             key: None,
+            reprompt: CipherRepromptType::None,
+            favorite: None,
+            collection_ids: None,
         };
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(value["encryptedFor"], "user-uuid-1");
@@ -1811,6 +1895,9 @@ mod tests {
             ssh_key: None,
             encrypted_for: "user-uuid-1".to_string(),
             key: Some("2.itemkey".to_string()),
+            reprompt: CipherRepromptType::None,
+            favorite: None,
+            collection_ids: None,
         };
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(value["key"], "2.itemkey");
@@ -1833,6 +1920,9 @@ mod tests {
             password_history: vec![],
             encrypted_for: "user-uuid-1".to_string(),
             key: None,
+            reprompt: CipherRepromptType::None,
+            favorite: None,
+            collection_ids: None,
         };
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(value["encryptedFor"], "user-uuid-1");
@@ -1857,6 +1947,9 @@ mod tests {
             password_history: vec![],
             encrypted_for: "user-uuid-1".to_string(),
             key: Some("2.itemkey".to_string()),
+            reprompt: CipherRepromptType::None,
+            favorite: None,
+            collection_ids: None,
         };
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(value["key"], "2.itemkey");
@@ -1874,5 +1967,254 @@ mod tests {
         assert_eq!(ssh_key.private_key.as_deref(), Some("2.priv"));
         assert_eq!(ssh_key.public_key.as_deref(), Some("2.pub"));
         assert_eq!(ssh_key.fingerprint.as_deref(), Some("2.fp"));
+    }
+
+    // Minimal one-shot HTTP server: returns the raw request (head + body)
+    // and answers with `status`.
+    fn serve_once(status: u16) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut chunk).unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf).to_string();
+                if let Some(pos) = text.find("\r\n\r\n") {
+                    let len = text[..pos]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= pos + 4 + len {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            let _ = sock.write_all(
+                format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            String::from_utf8_lossy(&buf).to_string()
+        });
+        (url, handle)
+    }
+
+    fn ssh_data() -> crate::db::EntryData {
+        crate::db::EntryData::SshKey {
+            private_key: Some("2.priv".to_string()),
+            public_key: Some("2.pub".to_string()),
+            fingerprint: Some("2.fp".to_string()),
+        }
+    }
+
+    fn body_json(req: &str) -> serde_json::Value {
+        serde_json::from_str(req.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn test_add_ssh_key_sends_type_5_camel_case_and_headers() {
+        for status in [200, 201, 204] {
+            let (url, handle) = serve_once(status);
+            let client = Client::new(&url, &url, &url, None);
+            let data = ssh_data();
+            let ids = vec!["c1".to_string()];
+            client
+                .add(
+                    "tok",
+                    &CipherAdd {
+                        name: "n",
+                        data: &data,
+                        notes: None,
+                        folder_id: None,
+                        key: None,
+                        reprompt: CipherRepromptType::Password,
+                        favorite: Some(true),
+                        collection_ids: Some(&ids),
+                    },
+                    "uid",
+                )
+                .unwrap();
+            let req = handle.join().unwrap();
+            let lower = req.to_lowercase();
+            assert!(lower.contains("bitwarden-client-name: cli"));
+            assert!(lower.contains(&format!(
+                "bitwarden-client-version: {}",
+                env!("CARGO_PKG_VERSION")
+            )));
+            assert!(lower.contains("user-agent: rbw/"));
+            let body = body_json(&req);
+            assert_eq!(body["type"], 5);
+            assert_eq!(body["sshKey"]["privateKey"], "2.priv");
+            assert_eq!(body["sshKey"]["publicKey"], "2.pub");
+            assert_eq!(body["sshKey"]["keyFingerprint"], "2.fp");
+            assert!(body["sshKey"].get("PrivateKey").is_none());
+            assert_eq!(body["reprompt"], 1);
+            assert_eq!(body["favorite"], true);
+            assert_eq!(body["collectionIds"][0], "c1");
+        }
+    }
+
+    #[test]
+    fn test_add_rejects_other_status() {
+        let (url, handle) = serve_once(500);
+        let client = Client::new(&url, &url, &url, None);
+        let data = ssh_data();
+        let res = client.add(
+            "tok",
+            &CipherAdd {
+                name: "n",
+                data: &data,
+                notes: None,
+                folder_id: None,
+                key: None,
+                reprompt: CipherRepromptType::None,
+                favorite: None,
+                collection_ids: None,
+            },
+            "uid",
+        );
+        handle.join().unwrap();
+        assert!(matches!(res, Err(Error::RequestFailed { status: 500 })));
+    }
+
+    #[test]
+    fn test_edit_preserves_reprompt_favorite_collections_key() {
+        let (url, handle) = serve_once(204);
+        let client = Client::new(&url, &url, &url, None);
+        let data = ssh_data();
+        let ids = vec!["c1".to_string(), "c2".to_string()];
+        client
+            .edit(
+                "tok",
+                &CipherEdit {
+                    id: "id1",
+                    org_id: Some("org"),
+                    name: "n",
+                    data: &data,
+                    fields: &[],
+                    notes: None,
+                    folder_uuid: None,
+                    history: &[],
+                    key: Some("2.itemkey"),
+                    reprompt: CipherRepromptType::Password,
+                    favorite: Some(true),
+                    collection_ids: Some(&ids),
+                },
+                "uid",
+            )
+            .unwrap();
+        let req = handle.join().unwrap();
+        assert!(req.starts_with("PUT /ciphers/id1 "));
+        assert!(req.to_lowercase().contains("bitwarden-client-name: cli"));
+        let body = body_json(&req);
+        assert_eq!(body["type"], 5);
+        assert_eq!(body["sshKey"]["keyFingerprint"], "2.fp");
+        assert_eq!(body["reprompt"], 1);
+        assert_eq!(body["favorite"], true);
+        assert_eq!(body["collectionIds"], serde_json::json!(["c1", "c2"]));
+        assert_eq!(body["key"], "2.itemkey");
+    }
+
+    #[test]
+    fn test_blocking_methods_send_bitwarden_headers() {
+        let (url, handle) = serve_once(200);
+        let client = Client::new(&url, &url, &url, None);
+        client.remove("tok", "id1").unwrap();
+        let req = handle.join().unwrap().to_lowercase();
+        assert!(req.contains("bitwarden-client-name: cli"));
+        assert!(req.contains("user-agent: rbw/"));
+
+        let (url, handle) = serve_once(200);
+        let client = Client::new(&url, &url, &url, None);
+        let _ = client.exchange_refresh_token("r");
+        let req = handle.join().unwrap().to_lowercase();
+        assert!(req.contains("bitwarden-client-name: cli"));
+    }
+
+    #[test]
+    fn test_blocking_client_reports_missing_client_cert() {
+        let client = Client::new(
+            "http://x",
+            "http://x",
+            "http://x",
+            Some(std::path::Path::new("/nonexistent/rbw-cert.pem")),
+        );
+        assert!(matches!(
+            client.blocking_client(),
+            Err(Error::LoadClientCert { .. })
+        ));
+    }
+
+    #[test]
+    fn test_sync_res_cipher_ssh_key_aliases_and_metadata() {
+        for fp_key in ["keyFingerprint", "KeyFingerprint", "Fingerprint"] {
+            let json = format!(
+                r#"{{"id":"i","name":"n","reprompt":1,"favorite":true,
+                "collectionIds":["c"],"creationDate":"2024-01-02T03:04:05.123Z",
+                "revisionDate":"2024-02-03T04:05:06Z",
+                "sshKey":{{"privateKey":"p","publicKey":"u","{fp_key}":"f"}}}}"#
+            );
+            let c: SyncResCipher = serde_json::from_str(&json).unwrap();
+            let e = c.to_entry(&[]).unwrap();
+            match &e.data {
+                crate::db::EntryData::SshKey { fingerprint, .. } => {
+                    assert_eq!(fingerprint.as_deref(), Some("f"));
+                }
+                _ => panic!("expected ssh key"),
+            }
+            assert_eq!(
+                e.master_password_reprompt,
+                CipherRepromptType::Password
+            );
+            assert_eq!(e.favorite, Some(true));
+            assert_eq!(e.collection_ids, Some(vec!["c".to_string()]));
+            assert_eq!(
+                e.creation_date.as_deref(),
+                Some("2024-01-02T03:04:05.123Z")
+            );
+            assert_eq!(
+                e.revision_date.as_deref(),
+                Some("2024-02-03T04:05:06Z")
+            );
+        }
+    }
+
+    #[test]
+    fn test_sync_res_cipher_tolerates_null_and_missing_metadata() {
+        let json = r#"{"id":"i","name":"n","reprompt":0,
+            "collectionIds":null,"favorite":null,"creationDate":null,
+            "sshKey":{"privateKey":"p"}}"#;
+        let c: SyncResCipher = serde_json::from_str(json).unwrap();
+        let e = c.to_entry(&[]).unwrap();
+        assert_eq!(e.favorite, None);
+        assert_eq!(e.collection_ids, None);
+        assert_eq!(e.creation_date, None);
+        assert_eq!(e.revision_date, None);
+    }
+
+    #[test]
+    fn test_old_db_entry_without_new_fields_deserializes() {
+        let json = r#"{"id":"i","org_id":null,"folder":null,
+            "folder_id":null,"name":"n","data":"SecureNote","fields":[],
+            "notes":null,"history":[],"key":null,
+            "master_password_reprompt":1}"#;
+        let e: crate::db::Entry = serde_json::from_str(json).unwrap();
+        assert_eq!(e.favorite, None);
+        assert_eq!(e.collection_ids, None);
+        assert_eq!(e.creation_date, None);
+        assert_eq!(e.revision_date, None);
+        assert_eq!(e.master_password_reprompt, CipherRepromptType::Password);
     }
 }

@@ -1604,6 +1604,9 @@ pub fn add(
             notes: notes.as_deref(),
             folder_id: folder_id.as_deref(),
             key: Some(&entry_key),
+            reprompt: rbw::api::CipherRepromptType::None,
+            favorite: None,
+            collection_ids: None,
         },
     )? {
         db.access_token = Some(access_token);
@@ -1711,6 +1714,9 @@ pub fn generate(
                 notes: None,
                 folder_id: folder_id.as_deref(),
                 key: Some(&entry_key),
+                reprompt: rbw::api::CipherRepromptType::None,
+                favorite: None,
+                collection_ids: None,
             },
         )? {
             db.access_token = Some(access_token);
@@ -1796,6 +1802,9 @@ pub fn edit(
             folder_uuid: entry.folder_id.as_deref(),
             history: &history,
             key: entry.key.as_deref(),
+            reprompt: entry.master_password_reprompt,
+            favorite: entry.favorite,
+            collection_ids: entry.collection_ids.as_deref(),
         },
     )? {
         db.access_token = Some(access_token);
@@ -1899,6 +1908,9 @@ pub fn migrate_keys(dry_run: bool) -> anyhow::Result<()> {
                     folder_uuid: rekeyed.folder_id.as_deref(),
                     history: &rekeyed.history,
                     key: rekeyed.key.as_deref(),
+                    reprompt: rekeyed.master_password_reprompt,
+                    favorite: rekeyed.favorite,
+                    collection_ids: rekeyed.collection_ids.as_deref(),
                 },
             )? {
                 db.access_token = Some(new_access_token);
@@ -4398,6 +4410,10 @@ mod test {
                 history: vec![],
                 key: None,
                 master_password_reprompt: rbw::api::CipherRepromptType::None,
+                favorite: None,
+                collection_ids: None,
+                creation_date: None,
+                revision_date: None,
             },
             DecryptedSearchCipher {
                 id: id.to_string(),
@@ -4459,6 +4475,10 @@ mod test {
             history: vec![],
             key: None,
             master_password_reprompt: rbw::api::CipherRepromptType::None,
+            favorite: None,
+            collection_ids: None,
+            creation_date: None,
+            revision_date: None,
         }
     }
 

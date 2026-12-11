@@ -951,6 +951,10 @@ fn rekey_entry_with_keys(
         history,
         key: Some(enc_item_key),
         master_password_reprompt: entry.master_password_reprompt,
+        favorite: entry.favorite,
+        collection_ids: entry.collection_ids.clone(),
+        creation_date: entry.creation_date.clone(),
+        revision_date: entry.revision_date.clone(),
     })
 }
 
@@ -1382,6 +1386,10 @@ mod tests {
             }],
             key: None,
             master_password_reprompt: rbw::api::CipherRepromptType::Password,
+            favorite: None,
+            collection_ids: None,
+            creation_date: None,
+            revision_date: None,
         }
     }
 
@@ -1495,6 +1503,10 @@ mod tests {
             history: vec![],
             key: None,
             master_password_reprompt: rbw::api::CipherRepromptType::None,
+            favorite: None,
+            collection_ids: None,
+            creation_date: None,
+            revision_date: None,
         };
 
         let rekeyed = rekey_entry_with_keys(&entry, &user_keys).unwrap();
@@ -1552,6 +1564,10 @@ mod tests {
             history: vec![],
             key: Some("2.existing".to_string()),
             master_password_reprompt: rbw::api::CipherRepromptType::None,
+            favorite: None,
+            collection_ids: None,
+            creation_date: None,
+            revision_date: None,
         };
         assert!(rekey_entry_with_keys(&base, &user_keys).is_err());
 
@@ -1591,6 +1607,10 @@ mod tests {
             history: vec![],
             key: None,
             master_password_reprompt: rbw::api::CipherRepromptType::None,
+            favorite: None,
+            collection_ids: None,
+            creation_date: None,
+            revision_date: None,
         };
         let valid_entry = rbw::db::Entry {
             id: "valid-ssh".to_string(),
@@ -1608,6 +1628,10 @@ mod tests {
             history: vec![],
             key: None,
             master_password_reprompt: rbw::api::CipherRepromptType::None,
+            favorite: None,
+            collection_ids: None,
+            creation_date: None,
+            revision_date: None,
         };
 
         let (timeout, _rx) = crate::timeout::Timeout::new();
