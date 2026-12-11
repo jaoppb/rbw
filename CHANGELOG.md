@@ -11,6 +11,11 @@
   `key` for newly created entries (#27).
 * Added `rbw migrate keys [--dry-run]` to migrate existing entries without a
   per-item `key` to use per-item encryption keys (#27).
+* Added `SshKey` (`type: 5`) write support to the API client (camelCase
+  `sshKey` payloads, type derived from the entry, `200`/`201`/`204` accepted),
+  preserved `reprompt`, `favorite`, and `collectionIds` on `PUT /ciphers/{id}`,
+  and persisted item `creationDate`/`revisionDate` timestamps on synced
+  entries (#31).
 
 ### Changed
 
@@ -22,6 +27,9 @@
   handler on `ssh-key` 0.7 and `rsa` 0.10, upgraded RustCrypto crates, bumped
   MSRV to Rust 1.89, and resolved the remaining ignored RustSec advisories
   (#24).
+* Blocking API calls (`add`, `edit`, `remove`, folders, token refresh) now send
+  the client certificate, `User-Agent`, and `Bitwarden-*` headers like the
+  async client (#31).
 
 ### Fixed
 

@@ -1,6 +1,6 @@
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 
-const PROTOCOL_REVISION: u32 = 1;
+const PROTOCOL_REVISION: u32 = 2;
 
 pub const VERSION: u32 = {
     const fn unwrap(res: &Result<u32, std::num::ParseIntError>) -> u32 {
