@@ -105,6 +105,7 @@ impl Agent {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_request(
     sock: &mut crate::sock::Sock,
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
@@ -188,6 +189,16 @@ async fn handle_request(
         }
         rbw::protocol::Action::RekeyEntry { entry } => {
             crate::actions::rekey_entry(sock, state.clone(), entry).await?;
+            true
+        }
+        rbw::protocol::Action::Reprompt { entry_id } => {
+            crate::actions::reprompt(
+                sock,
+                state.clone(),
+                &environment,
+                entry_id,
+            )
+            .await?;
             true
         }
         rbw::protocol::Action::ClipboardStore { text } => {

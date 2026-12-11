@@ -11,6 +11,9 @@ pub struct State {
     pub notifications_handler: crate::notifications::Handler,
     pub master_password_reprompt: std::collections::HashSet<[u8; 32]>,
     pub master_password_reprompt_initialized: bool,
+    // ids of entries that had master password reprompt enabled during the
+    // most recent sync (see `set_master_password_reprompt`)
+    pub master_password_reprompt_entries: std::collections::HashSet<String>,
 
     // this is stored here specifically for the use of the ssh agent, because
     // requests made to the ssh agent don't include an environment, and so we
@@ -79,6 +82,11 @@ impl State {
         entries: &[rbw::db::Entry],
     ) {
         self.master_password_reprompt.clear();
+        self.master_password_reprompt_entries = entries
+            .iter()
+            .filter(|entry| entry.master_password_reprompt())
+            .map(|entry| entry.id.clone())
+            .collect();
 
         let mut hasher = sha2::Sha256::new();
         let mut insert = |s: Option<&str>| {
@@ -129,6 +137,10 @@ impl State {
         self.master_password_reprompt_initialized = true;
     }
 
+    pub fn entry_needs_reprompt(&self, entry_id: &str) -> bool {
+        self.master_password_reprompt_entries.contains(entry_id)
+    }
+
     pub fn master_password_reprompt_initialized(&self) -> bool {
         self.master_password_reprompt_initialized
     }
@@ -142,5 +154,71 @@ impl State {
         environment: rbw::protocol::Environment,
     ) {
         self.last_environment = environment;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: &str, reprompt: bool) -> rbw::db::Entry {
+        rbw::db::Entry {
+            id: id.to_string(),
+            org_id: None,
+            folder: None,
+            folder_id: None,
+            name: "n".to_string(),
+            data: rbw::db::EntryData::SshKey {
+                private_key: Some("priv".to_string()),
+                public_key: None,
+                fingerprint: None,
+            },
+            fields: vec![],
+            notes: None,
+            history: vec![],
+            key: None,
+            master_password_reprompt: if reprompt {
+                rbw::api::CipherRepromptType::Password
+            } else {
+                rbw::api::CipherRepromptType::None
+            },
+            favorite: None,
+            collection_ids: None,
+            creation_date: None,
+            revision_date: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn reprompt_entry_ids_come_from_synced_entries() {
+        let (timeout, _rx) = crate::timeout::Timeout::new();
+        let (sync_timeout, _rx2) = crate::timeout::Timeout::new();
+        let mut state = State {
+            priv_key: None,
+            org_keys: None,
+            timeout,
+            timeout_duration: std::time::Duration::from_secs(60),
+            sync_timeout,
+            sync_timeout_duration: std::time::Duration::from_secs(60),
+            notifications_handler: crate::notifications::Handler::new(),
+            master_password_reprompt: std::collections::HashSet::new(),
+            master_password_reprompt_entries: std::collections::HashSet::new(
+            ),
+            master_password_reprompt_initialized: false,
+            last_environment: rbw::protocol::Environment::default(),
+            #[cfg(feature = "clipboard")]
+            clipboard: None,
+        };
+        state.set_master_password_reprompt(&[
+            entry("locked", true),
+            entry("open", false),
+        ]);
+        assert!(state.entry_needs_reprompt("locked"));
+        assert!(!state.entry_needs_reprompt("open"));
+        assert!(!state.entry_needs_reprompt("unknown"));
+
+        // a later sync replaces the set
+        state.set_master_password_reprompt(&[entry("open", false)]);
+        assert!(!state.entry_needs_reprompt("locked"));
     }
 }
