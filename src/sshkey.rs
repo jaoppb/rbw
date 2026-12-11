@@ -210,6 +210,132 @@ pub fn key_material(
     })
 }
 
+/// How a key rates in `rbw ssh audit`, ignoring age.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Health {
+    Ok,
+    /// RSA below [`MIN_RSA_BITS`].
+    Weak,
+    /// `ssh-dss`.
+    Legacy,
+    Unparseable,
+}
+
+impl Health {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Weak => "weak",
+            Self::Legacy => "legacy",
+            Self::Unparseable => "unparseable",
+        }
+    }
+}
+
+/// Non-sensitive facts derived from a `public_key` line.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PublicInfo {
+    pub algorithm: String,
+    pub bits: Option<u32>,
+    pub fingerprint: String,
+    pub comment: String,
+    pub health: Health,
+}
+
+impl PublicInfo {
+    /// Sentinel used when the public key is missing or fails to parse.
+    pub fn unknown() -> Self {
+        Self {
+            algorithm: "unknown".to_string(),
+            bits: None,
+            fingerprint: "-".to_string(),
+            comment: String::new(),
+            health: Health::Unparseable,
+        }
+    }
+}
+
+fn mpint_bits(bytes: &[u8]) -> Option<u32> {
+    let first = bytes.iter().position(|b| *b != 0)?;
+    let top = u32::from(bytes[first]).leading_zeros() - 24;
+    u32::try_from((bytes.len() - first) * 8)
+        .ok()
+        .map(|b| b - top)
+}
+
+/// `ssh-key` gates DSA parsing, so classify `ssh-dss` from the raw blob.
+fn classify_dss(line: &str) -> Option<PublicInfo> {
+    let mut parts = line.split_whitespace();
+    if parts.next()? != "ssh-dss" {
+        return None;
+    }
+    let blob = base64::engine::general_purpose::STANDARD
+        .decode(parts.next()?)
+        .ok()?;
+    let mut data = &blob[..];
+    if read_string(&mut data)? != b"ssh-dss" {
+        return None;
+    }
+    let p = read_string(&mut data)?;
+    let digest = {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(&blob)
+    };
+    let comment = parts.collect::<Vec<_>>().join(" ");
+    Some(PublicInfo {
+        algorithm: "ssh-dss".to_string(),
+        bits: mpint_bits(p),
+        fingerprint: format!(
+            "SHA256:{}",
+            base64::engine::general_purpose::STANDARD_NO_PAD.encode(digest)
+        ),
+        comment: sanitize_comment(&comment),
+        health: Health::Legacy,
+    })
+}
+
+/// Derive algorithm, size, fingerprint and comment from a public key line.
+/// Anything unparseable (or missing) yields [`PublicInfo::unknown`].
+pub fn inspect_public_key(public_key: Option<&str>) -> PublicInfo {
+    let Some(line) = public_key.map(str::trim) else {
+        return PublicInfo::unknown();
+    };
+    if let Some(info) = classify_dss(line) {
+        return info;
+    }
+    let Ok(key) = ssh_key::PublicKey::from_openssh(line) else {
+        return PublicInfo::unknown();
+    };
+    let algorithm = key.algorithm().to_string();
+    let bits = key.key_data().rsa().map_or_else(
+        || {
+            if algorithm == "ssh-ed25519" {
+                Some(256)
+            } else {
+                algorithm
+                    .strip_prefix("ecdsa-sha2-nistp")
+                    .and_then(|n| n.parse().ok())
+            }
+        },
+        |rsa| mpint_bits(rsa.n().as_bytes()),
+    );
+    let health = if bits.is_some_and(|b| b < MIN_RSA_BITS)
+        && key.key_data().rsa().is_some()
+    {
+        Health::Weak
+    } else {
+        Health::Ok
+    };
+    PublicInfo {
+        algorithm,
+        bits,
+        fingerprint: key.fingerprint(ssh_key::HashAlg::Sha256).to_string(),
+        comment: sanitize_comment(key.comment().as_ref()),
+        health,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,5 +478,83 @@ mod tests {
             key_material(&plain, None).unwrap().fingerprint,
             key_material(&key, None).unwrap().fingerprint
         );
+    }
+
+    #[test]
+    fn inspects_public_keys() {
+        let key = ed25519("me@host");
+        let m = key_material(&key, None).unwrap();
+        let info = inspect_public_key(Some(&m.public_key));
+        assert_eq!(info.algorithm, "ssh-ed25519");
+        assert_eq!(info.bits, Some(256));
+        assert_eq!(info.fingerprint, m.fingerprint);
+        assert_eq!(info.comment, "me@host");
+        assert_eq!(info.health, Health::Ok);
+
+        let key = generate(Algorithm::EcdsaP384, None, "").unwrap();
+        let m = key_material(&key, None).unwrap();
+        assert_eq!(inspect_public_key(Some(&m.public_key)).bits, Some(384));
+
+        let key = generate(Algorithm::MlDsa44Ed25519, None, "").unwrap();
+        let m = key_material(&key, None).unwrap();
+        let info = inspect_public_key(Some(&m.public_key));
+        assert_eq!(info.algorithm, "ssh-mldsa44-ed25519");
+        assert_eq!(info.bits, None);
+        assert_eq!(info.health, Health::Ok);
+    }
+
+    #[test]
+    fn rsa_below_3072_is_weak() {
+        let pair =
+            ssh_key::private::RsaKeypair::random(&mut rand::rng(), 2048)
+                .unwrap();
+        let key = ssh_key::PrivateKey::new(
+            ssh_key::private::KeypairData::from(pair),
+            "",
+        )
+        .unwrap();
+        let line = key.public_key().to_openssh().unwrap();
+        let info = inspect_public_key(Some(&line));
+        assert_eq!(info.algorithm, "ssh-rsa");
+        assert_eq!(info.bits, Some(2048));
+        assert_eq!(info.health, Health::Weak);
+    }
+
+    #[test]
+    fn dss_is_legacy_with_bits() {
+        // minimal synthetic blob: "ssh-dss", p (1024-bit), q, g, y
+        let mut blob = Vec::new();
+        let mut put = |b: &[u8]| {
+            blob.extend((u32::try_from(b.len()).unwrap()).to_be_bytes());
+            blob.extend(b);
+        };
+        put(b"ssh-dss");
+        let mut p = vec![0_u8];
+        p.extend([0xff; 128]);
+        put(&p);
+        put(&[1]);
+        put(&[1]);
+        put(&[1]);
+        let line = format!(
+            "ssh-dss {} legacy\tbox",
+            base64::engine::general_purpose::STANDARD.encode(&blob)
+        );
+        let info = inspect_public_key(Some(&line));
+        assert_eq!(info.algorithm, "ssh-dss");
+        assert_eq!(info.bits, Some(1024));
+        assert_eq!(info.health, Health::Legacy);
+        assert!(info.fingerprint.starts_with("SHA256:"));
+        assert_eq!(info.comment, "legacy box");
+    }
+
+    #[test]
+    fn unparseable_yields_sentinels() {
+        for line in [None, Some("garbage"), Some("ssh-ed25519 AAAA")] {
+            let info = inspect_public_key(line);
+            assert_eq!(info, PublicInfo::unknown());
+            assert_eq!(info.algorithm, "unknown");
+            assert_eq!(info.fingerprint, "-");
+            assert_eq!(info.health, Health::Unparseable);
+        }
     }
 }
