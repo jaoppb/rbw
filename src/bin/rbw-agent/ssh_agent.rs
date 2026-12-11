@@ -100,6 +100,20 @@ async fn handle_message(
     }
 }
 
+fn is_supported_signing_algorithm(alg: &ssh_key::Algorithm) -> bool {
+    matches!(
+        alg,
+        ssh_key::Algorithm::Ed25519
+            | ssh_key::Algorithm::Rsa { .. }
+            | ssh_key::Algorithm::Ecdsa {
+                curve: ssh_key::EcdsaCurve::NistP256
+                    | ssh_key::EcdsaCurve::NistP384
+                    | ssh_key::EcdsaCurve::NistP521
+            }
+            | ssh_key::Algorithm::MlDsa44Ed25519
+    )
+}
+
 async fn request_identities(provider: &impl SshKeyProvider) -> Vec<u8> {
     let pubkeys = match provider.public_keys().await {
         Ok(keys) => keys,
@@ -118,6 +132,13 @@ async fn request_identities(provider: &impl SshKeyProvider) -> Vec<u8> {
                 continue;
             }
         };
+        let alg = pk.algorithm();
+        if !is_supported_signing_algorithm(&alg) {
+            log::warn!(
+                "skipping unsupported SSH public key algorithm: {alg}"
+            );
+            continue;
+        }
         match pk.to_bytes() {
             Ok(bytes) => encoded_keys.push(bytes),
             Err(e) => {
@@ -211,6 +232,14 @@ fn sign_with_key(
             key.try_sign(data).map_err(anyhow::Error::new)
         }
 
+        ssh_key::private::KeypairData::Ecdsa(key) => {
+            key.try_sign(data).map_err(anyhow::Error::new)
+        }
+
+        ssh_key::private::KeypairData::MlDsa44Ed25519(key) => {
+            key.try_sign(data).map_err(anyhow::Error::new)
+        }
+
         ssh_key::private::KeypairData::Rsa(key) => {
             let rsa_key =
                 rsa::PrivateKey::try_from(key).map_err(anyhow::Error::new)?;
@@ -252,10 +281,12 @@ fn sign_with_key(
             .map_err(anyhow::Error::new)
         }
 
-        other => Err(anyhow::anyhow!(
-            "Unsupported SSH key algorithm: {:?}",
-            other.algorithm()
-        )),
+        other => {
+            let alg = other
+                .algorithm()
+                .map_or_else(|_| "unknown".to_string(), |a| a.to_string());
+            Err(anyhow::anyhow!("Unsupported SSH key algorithm: {alg}"))
+        }
     }
 }
 
@@ -516,5 +547,345 @@ mod tests {
 
         let res = server_task.await.unwrap();
         assert!(res.is_err());
+    }
+
+    fn keypair(alg: ssh_key::Algorithm) -> ssh_key::PrivateKey {
+        let mut rng = rand::rng();
+        ssh_key::PrivateKey::random(&mut rng, alg).unwrap()
+    }
+
+    fn dummy_dsa_pubkey() -> ssh_key::PublicKey {
+        let mut blob = Vec::new();
+        write_ssh_string(&mut blob, b"ssh-dss").unwrap();
+        for _ in 0..4 {
+            write_ssh_string(&mut blob, &[1]).unwrap();
+        }
+        ssh_key::PublicKey::from_bytes(&blob).unwrap()
+    }
+
+    fn dummy_sk_ed25519_pubkey() -> ssh_key::PublicKey {
+        let ed = ed25519_keypair();
+        let mut blob = Vec::new();
+        write_ssh_string(&mut blob, b"sk-ssh-ed25519@openssh.com").unwrap();
+        write_ssh_string(
+            &mut blob,
+            ed.public_key().key_data().ed25519().unwrap().as_ref(),
+        )
+        .unwrap();
+        write_ssh_string(&mut blob, b"ssh:").unwrap();
+        ssh_key::PublicKey::from_bytes(&blob).unwrap()
+    }
+
+    async fn read_identities_over_wire(
+        client: &mut tokio::net::UnixStream,
+    ) -> Vec<Vec<u8>> {
+        write_frame(client, &[SSH_AGENTC_REQUEST_IDENTITIES])
+            .await
+            .unwrap();
+        let resp = read_frame(client).await.unwrap().unwrap();
+        assert_eq!(resp[0], SSH_AGENT_IDENTITIES_ANSWER);
+        let mut cursor = &resp[1..];
+        let count = read_u32(&mut cursor).unwrap();
+        let mut blobs = Vec::with_capacity(usize::try_from(count).unwrap());
+        for _ in 0..count {
+            let blob = read_ssh_string(&mut cursor).unwrap().to_vec();
+            let comment = read_ssh_string(&mut cursor).unwrap();
+            assert_eq!(comment, b"");
+            blobs.push(blob);
+        }
+        assert_eq!(cursor, b"");
+        blobs
+    }
+
+    async fn sign_over_wire(
+        client: &mut tokio::net::UnixStream,
+        pubkey: &[u8],
+        data: &[u8],
+        flags: u32,
+    ) -> (String, Vec<u8>) {
+        write_frame(client, &build_sign_request(pubkey, data, flags))
+            .await
+            .unwrap();
+        let resp = read_frame(client).await.unwrap().unwrap();
+        assert_eq!(resp[0], SSH_AGENT_SIGN_RESPONSE);
+        let mut cursor = &resp[1..];
+        let mut sig_wire = read_ssh_string(&mut cursor).unwrap();
+        assert_eq!(cursor, b"");
+        let alg =
+            std::str::from_utf8(read_ssh_string(&mut sig_wire).unwrap())
+                .unwrap()
+                .to_string();
+        let sig_bytes = read_ssh_string(&mut sig_wire).unwrap().to_vec();
+        assert_eq!(sig_wire, b"");
+        (alg, sig_bytes)
+    }
+
+    #[tokio::test]
+    async fn test_wire_identities_skips_dsa_and_sk_keys() {
+        let ed = ed25519_keypair();
+        let p256 = keypair(ssh_key::Algorithm::Ecdsa {
+            curve: ssh_key::EcdsaCurve::NistP256,
+        });
+        let mldsa = keypair(ssh_key::Algorithm::MlDsa44Ed25519);
+        let dsa_pub = dummy_dsa_pubkey();
+        let sk_pub = dummy_sk_ed25519_pubkey();
+
+        let provider = MockProvider {
+            pubkeys: vec![
+                dsa_pub.to_openssh().unwrap(),
+                sk_pub.to_openssh().unwrap(),
+                ed.public_key().to_openssh().unwrap(),
+                p256.public_key().to_openssh().unwrap(),
+                mldsa.public_key().to_openssh().unwrap(),
+            ],
+            privkeys: vec![],
+        };
+
+        let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
+        let server_task = tokio::spawn(async move {
+            handle_connection(server, &provider).await
+        });
+
+        let blobs = read_identities_over_wire(&mut client).await;
+        assert_eq!(
+            blobs,
+            vec![
+                ed.public_key().to_bytes().unwrap(),
+                p256.public_key().to_bytes().unwrap(),
+                mldsa.public_key().to_bytes().unwrap(),
+            ]
+        );
+
+        // Signing with ssh-dss or sk-* returns SSH_AGENT_FAILURE and keeps socket open
+        for unsupported in
+            [dsa_pub.to_bytes().unwrap(), sk_pub.to_bytes().unwrap()]
+        {
+            write_frame(
+                &mut client,
+                &build_sign_request(&unsupported, b"msg", 0),
+            )
+            .await
+            .unwrap();
+            let resp = read_frame(&mut client).await.unwrap().unwrap();
+            assert_eq!(resp, vec![SSH_AGENT_FAILURE]);
+        }
+
+        // Socket remains open and functional after unsupported sign requests
+        let blobs_after = read_identities_over_wire(&mut client).await;
+        assert_eq!(blobs_after.len(), 3);
+
+        drop(client);
+        server_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_wire_sign_ecdsa_all_curves() {
+        let p256 = keypair(ssh_key::Algorithm::Ecdsa {
+            curve: ssh_key::EcdsaCurve::NistP256,
+        });
+        let p384 = keypair(ssh_key::Algorithm::Ecdsa {
+            curve: ssh_key::EcdsaCurve::NistP384,
+        });
+        let p521 = keypair(ssh_key::Algorithm::Ecdsa {
+            curve: ssh_key::EcdsaCurve::NistP521,
+        });
+
+        let keys = [
+            (
+                p256.clone(),
+                ssh_key::Algorithm::Ecdsa {
+                    curve: ssh_key::EcdsaCurve::NistP256,
+                },
+                "ecdsa-sha2-nistp256",
+            ),
+            (
+                p384.clone(),
+                ssh_key::Algorithm::Ecdsa {
+                    curve: ssh_key::EcdsaCurve::NistP384,
+                },
+                "ecdsa-sha2-nistp384",
+            ),
+            (
+                p521.clone(),
+                ssh_key::Algorithm::Ecdsa {
+                    curve: ssh_key::EcdsaCurve::NistP521,
+                },
+                "ecdsa-sha2-nistp521",
+            ),
+        ];
+
+        let provider = MockProvider {
+            pubkeys: keys
+                .iter()
+                .map(|(k, _, _)| k.public_key().to_openssh().unwrap())
+                .collect(),
+            privkeys: keys.iter().map(|(k, _, _)| k.clone()).collect(),
+        };
+
+        let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
+        let server_task = tokio::spawn(async move {
+            handle_connection(server, &provider).await
+        });
+
+        let msg = b"ecdsa-agent-signing-challenge";
+        for (key, expected_alg, expected_alg_str) in &keys {
+            let pub_bytes = key.public_key().to_bytes().unwrap();
+            // Pass non-zero RSA flags to verify non-RSA keys ignore them
+            let (alg, sig_bytes) = sign_over_wire(
+                &mut client,
+                &pub_bytes,
+                msg,
+                SSH_AGENT_RSA_SHA2_512,
+            )
+            .await;
+            assert_eq!(alg, *expected_alg_str);
+            let sig =
+                ssh_key::Signature::new(expected_alg.clone(), sig_bytes)
+                    .unwrap();
+            signature::Verifier::verify(key.public_key(), msg, &sig).unwrap();
+        }
+
+        drop(client);
+        server_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_wire_sign_mldsa44_ed25519() {
+        let mldsa = keypair(ssh_key::Algorithm::MlDsa44Ed25519);
+        let pub_bytes = mldsa.public_key().to_bytes().unwrap();
+
+        let provider = MockProvider {
+            pubkeys: vec![mldsa.public_key().to_openssh().unwrap()],
+            privkeys: vec![mldsa.clone()],
+        };
+
+        let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
+        let server_task = tokio::spawn(async move {
+            handle_connection(server, &provider).await
+        });
+
+        let msg = b"mldsa44-ed25519-agent-signing-challenge";
+        let (alg, sig_bytes) = sign_over_wire(
+            &mut client,
+            &pub_bytes,
+            msg,
+            SSH_AGENT_RSA_SHA2_256,
+        )
+        .await;
+        assert_eq!(alg, "ssh-mldsa44-ed25519");
+        let sig = ssh_key::Signature::new(
+            ssh_key::Algorithm::MlDsa44Ed25519,
+            sig_bytes,
+        )
+        .unwrap();
+        signature::Verifier::verify(mldsa.public_key(), msg, &sig).unwrap();
+
+        drop(client);
+        server_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_openssh_mldsa44_ed25519_interop() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("id_mldsa");
+        let keygen_out = std::process::Command::new("ssh-keygen")
+            .args(["-t", "mldsa44-ed25519", "-N", "", "-f"])
+            .arg(&key_path)
+            .output();
+
+        let Ok(keygen_out) = keygen_out else {
+            return;
+        };
+        if !keygen_out.status.success() {
+            // OpenSSH < 10.6p2 in environment; wire-level test covers signing.
+            return;
+        }
+
+        let priv_openssh = std::fs::read_to_string(&key_path).unwrap();
+        let pub_openssh =
+            std::fs::read_to_string(dir.path().join("id_mldsa.pub")).unwrap();
+        let privkey =
+            ssh_key::PrivateKey::from_openssh(&priv_openssh).unwrap();
+
+        let sock_path = dir.path().join("agent.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let provider = MockProvider {
+            pubkeys: vec![pub_openssh.clone()],
+            privkeys: vec![privkey],
+        };
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let p = MockProvider {
+                    pubkeys: provider.pubkeys.clone(),
+                    privkeys: provider.privkeys.clone(),
+                };
+                tokio::spawn(async move {
+                    let _ = handle_connection(stream, &p).await;
+                });
+            }
+        });
+
+        let add_l = tokio::process::Command::new("ssh-add")
+            .arg("-L")
+            .env("SSH_AUTH_SOCK", &sock_path)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            add_l.status.success(),
+            "ssh-add -L failed: {}",
+            String::from_utf8_lossy(&add_l.stderr)
+        );
+        let listed = String::from_utf8_lossy(&add_l.stdout);
+        assert!(listed.contains("ssh-mldsa44-ed25519"));
+
+        let payload_path = dir.path().join("payload.txt");
+        std::fs::write(&payload_path, b"openssh-10.6p2-mldsa-interop")
+            .unwrap();
+
+        let sign_out = tokio::process::Command::new("ssh-keygen")
+            .args(["-Y", "sign", "-f"])
+            .arg(dir.path().join("id_mldsa.pub"))
+            .args(["-n", "file"])
+            .arg(&payload_path)
+            .env("SSH_AUTH_SOCK", &sock_path)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            sign_out.status.success(),
+            "ssh-keygen -Y sign failed: {}",
+            String::from_utf8_lossy(&sign_out.stderr)
+        );
+
+        let allowed_signers = dir.path().join("allowed_signers");
+        std::fs::write(
+            &allowed_signers,
+            format!("test@example.com {}", pub_openssh.trim()),
+        )
+        .unwrap();
+
+        let sig_path = dir.path().join("payload.txt.sig");
+        let payload_file = std::fs::File::open(&payload_path).unwrap();
+        let verify_out = tokio::process::Command::new("ssh-keygen")
+            .args(["-Y", "verify", "-f"])
+            .arg(&allowed_signers)
+            .args(["-I", "test@example.com", "-n", "file", "-s"])
+            .arg(&sig_path)
+            .stdin(payload_file)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            verify_out.status.success(),
+            "ssh-keygen -Y verify failed: {}",
+            String::from_utf8_lossy(&verify_out.stderr)
+        );
+
+        server_task.abort();
     }
 }

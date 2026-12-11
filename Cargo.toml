@@ -63,7 +63,15 @@ serde = { version = "1.0.228", features = ["derive"] }
 sha1 = "0.11.0"
 sha2 = "0.11.3"
 signature = "3.0.0"
-ssh-key = { version = "0.7.0", features = ["ed25519", "rsa", "std"] }
+ssh-key = { version = "0.7.0", features = [
+    "ed25519",
+    "mldsa44-ed25519",
+    "p256",
+    "p384",
+    "p521",
+    "rsa",
+    "std",
+] }
 tempfile = "3.24.0"
 terminal_size = "0.4.3"
 textwrap = "0.16.2"

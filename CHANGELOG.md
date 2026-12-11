@@ -4,6 +4,9 @@
 
 ### Added
 
+* `rbw-agent` now supports signing with `ssh-mldsa44-ed25519` and ECDSA
+  (`ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521`) SSH
+  keys, and skips/rejects unsupported `ssh-dss` and `sk-*` keys (#30).
 * `rbw add` and `rbw generate` now generate a per-item symmetric encryption
   `key` for newly created entries (#27).
 * Added `rbw migrate keys [--dry-run]` to migrate existing entries without a
