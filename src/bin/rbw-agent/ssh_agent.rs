@@ -788,18 +788,19 @@ mod tests {
     async fn test_openssh_mldsa44_ed25519_interop() {
         let dir = tempfile::tempdir().unwrap();
         let key_path = dir.path().join("id_mldsa");
+        // Needs OpenSSH >= 10.6p2 (provided by the Nix devShell); older
+        // releases use a draft algorithm name the agent does not serve.
         let keygen_out = std::process::Command::new("ssh-keygen")
             .args(["-t", "mldsa44-ed25519", "-N", "", "-f"])
             .arg(&key_path)
-            .output();
-
-        let Ok(keygen_out) = keygen_out else {
-            return;
-        };
-        if !keygen_out.status.success() {
-            // OpenSSH < 10.6p2 in environment; wire-level test covers signing.
-            return;
-        }
+            .output()
+            .expect("ssh-keygen (OpenSSH >= 10.6p2) must be on PATH");
+        assert!(
+            keygen_out.status.success(),
+            "ssh-keygen -t mldsa44-ed25519 failed (OpenSSH >= 10.6p2 \
+             required): {}",
+            String::from_utf8_lossy(&keygen_out.stderr)
+        );
 
         let priv_openssh = std::fs::read_to_string(&key_path).unwrap();
         let pub_openssh =

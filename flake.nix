@@ -197,6 +197,9 @@
               actionlint
               shellcheck
               file
+              # ssh-keygen/ssh-add for the mldsa44-ed25519 agent interop test;
+              # needs >= 10.6p2, so do not rely on the system OpenSSH.
+              openssh
             ];
             # Checked by the justfile's `_devshell` guard.
             RBW_DEVSHELL = "1";

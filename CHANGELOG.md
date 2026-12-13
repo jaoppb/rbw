@@ -59,6 +59,9 @@
 * `rbw-agent` now loads the keys of organizations created or joined after
   unlock (and drops removed ones) on `rbw sync`, so their items decrypt
   without `rbw lock` and `rbw unlock` (#48).
+* The `ssh-mldsa44-ed25519` agent interop test no longer depends on the
+  system OpenSSH (which broke on macOS): the devShell now provides OpenSSH
+  10.6p2 and the test requires it (#51).
 * `rbw list`, `rbw get`, `rbw search`, `rbw code`, `rbw edit`, and
   `rbw history` now warn and skip undecryptable vault entries (or fall back
   on undecryptable folders and custom fields) instead of aborting the entire
