@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.16.0] - 2026-12-13
+
 ### Added
 
 * `rbw-agent` now supports signing with `ssh-mldsa44-ed25519` and ECDSA
@@ -685,5 +687,6 @@ local vault with the necessary new data.*
 
 * Initial release
 
-[Unreleased]: https://github.com/jaoppb/rbw/compare/v1.15.0...HEAD
+[Unreleased]: https://github.com/jaoppb/rbw/compare/v1.16.0...HEAD
+[1.16.0]: https://github.com/jaoppb/rbw/compare/v1.15.0...v1.16.0
 [1.15.0]: https://github.com/doy/rbw/releases/tag/1.15.0
