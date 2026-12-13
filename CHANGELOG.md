@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Fixed
+
+* The release workflow now passes the tag to `tools release notes` as a
+  positional argument, so the GitHub release is created (#57).
+
+### Removed
+
+* Dropped the Intel macOS (`x86_64-apple-darwin`) release binary and the
+  `x86_64-darwin` flake system, since Nix no longer ships an installer for it
+  (#57).
+
 ## [1.16.0] - 2026-12-13
 
 ### Added
