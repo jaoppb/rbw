@@ -56,6 +56,8 @@
 
 ### Fixed
 
+* The `tag-release` workflow no longer fails at startup: its `release` job
+  now grants `contents: write` to the called `release.yml` workflow (#53).
 * `rbw-agent` now loads the keys of organizations created or joined after
   unlock (and drops removed ones) on `rbw sync`, so their items decrypt
   without `rbw lock` and `rbw unlock` (#48).
