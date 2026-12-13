@@ -682,3 +682,6 @@ local vault with the necessary new data.*
 ### Added
 
 * Initial release
+
+[Unreleased]: https://github.com/jaoppb/rbw/compare/v1.15.0...HEAD
+[1.15.0]: https://github.com/doy/rbw/releases/tag/1.15.0

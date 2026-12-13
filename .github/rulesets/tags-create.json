@@ -8,6 +8,8 @@
       "exclude": []
     }
   },
-  "bypass_actors": [],
+  "bypass_actors": [
+    { "actor_id": 6201511, "actor_type": "Integration", "bypass_mode": "always" }
+  ],
   "rules": [{ "type": "creation" }]
 }
