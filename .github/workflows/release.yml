@@ -47,7 +47,7 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag }}
           PRERELEASE: ${{ inputs.prerelease }}
         run: |
-          nix develop --command tools release notes --tag "${RELEASE_TAG}" > release-notes.md
+          nix develop --command tools release notes "${RELEASE_TAG}" > release-notes.md
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
             gh release edit "${RELEASE_TAG}" --notes-file release-notes.md
           else
@@ -75,9 +75,6 @@ jobs:
             attr: rbw
           - os: macos-latest
             target: aarch64-apple-darwin
-            attr: rbw
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
             attr: rbw
           - os: ubuntu-latest
             target: aarch64-linux-android
