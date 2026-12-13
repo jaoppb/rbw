@@ -546,6 +546,22 @@ pub async fn sync(
     db.entries = entries;
     save_db(&db).await?;
 
+    {
+        let mut state = state.lock().await;
+        if let (Some(user_keys), Some(org_keys)) =
+            (state.priv_key.clone(), state.org_keys.as_mut())
+        {
+            if let Err(e) = rbw::actions::refresh_org_keys(
+                &user_keys,
+                db.protected_private_key.as_deref().unwrap_or_default(),
+                &db.protected_org_keys,
+                org_keys,
+            ) {
+                eprintln!("failed to refresh organization keys: {e}");
+            }
+        }
+    }
+
     if let Err(e) = subscribe_to_notifications(state.clone()).await {
         eprintln!("failed to subscribe to notifications: {e}");
     }
