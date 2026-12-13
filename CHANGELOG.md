@@ -66,6 +66,8 @@
   `rbw-agent` socket parse errors, wrapped decrypted SSH private keys in
   `Zeroizing`, skipped corrupt SSH key entries with warnings, and released the
   agent `State` mutex during `pinentry` reprompts (#24).
+* Documented the investigation into GitHub Actions workflows not running on
+  this repository after 2026-12-10 (#46).
 
 ## [1.15.0] - 2025-12-31
 
