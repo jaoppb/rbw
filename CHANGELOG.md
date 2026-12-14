@@ -6,6 +6,8 @@
 
 * The release workflow now passes the tag to `tools release notes` as a
   positional argument, so the GitHub release is created (#57).
+* The release workflow's asset publish job now sets `GH_REPO`, so `gh` can
+  upload assets and publish the release without a repository checkout (#59).
 
 ### Removed
 
