@@ -257,28 +257,6 @@ fn add_once(
     Ok(())
 }
 
-pub fn edit(
-    access_token: &str,
-    refresh_token: &str,
-    user_id: Option<&str>,
-    cipher: &crate::api::CipherEdit<'_>,
-) -> Result<(Option<String>, ())> {
-    with_exchange_refresh_token(access_token, refresh_token, |access_token| {
-        edit_once(access_token, user_id, cipher)
-    })
-}
-
-fn edit_once(
-    access_token: &str,
-    user_id: Option<&str>,
-    cipher: &crate::api::CipherEdit<'_>,
-) -> Result<()> {
-    let encrypted_for = resolve_user_id(user_id, access_token)?;
-    let (client, _) = api_client()?;
-    client.edit(access_token, cipher, &encrypted_for)?;
-    Ok(())
-}
-
 pub fn remove(
     access_token: &str,
     refresh_token: &str,
