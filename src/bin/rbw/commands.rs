@@ -2671,7 +2671,7 @@ where
 }
 
 struct RotatedParts {
-    data: rbw::db::EntryData,
+    ssh_key: rbw::update::SshKey,
     notes: String,
     fields: Vec<rbw::db::Field>,
 }
@@ -2720,13 +2720,13 @@ where
         });
     }
 
-    let data = rbw::db::EntryData::SshKey {
-        private_key: Some(encrypt(&material.private_key, key, org_id)?),
-        public_key: Some(encrypt(&material.public_key, key, org_id)?),
-        fingerprint: Some(encrypt(&material.fingerprint, key, org_id)?),
+    let ssh_key = rbw::update::SshKey {
+        private_key: encrypt(&material.private_key, key, org_id)?,
+        public_key: encrypt(&material.public_key, key, org_id)?,
+        fingerprint: encrypt(&material.fingerprint, key, org_id)?,
     };
     Ok(RotatedParts {
-        data,
+        ssh_key,
         notes,
         fields,
     })
@@ -2817,7 +2817,7 @@ pub fn ssh_rotate(args: &SshRotateArgs<'_>) -> anyhow::Result<()> {
     // The vault may have changed while waiting for the confirmation or the
     // master password; never overwrite a newer revision.
     crate::actions::sync()?;
-    let mut db = load_db()?;
+    let db = load_db()?;
     let fresh = db
         .entries
         .iter()
@@ -2846,30 +2846,20 @@ pub fn ssh_rotate(args: &SshRotateArgs<'_>) -> anyhow::Result<()> {
         },
     )?;
 
-    let access_token = db.access_token.as_ref().unwrap();
-    let refresh_token = db.refresh_token.as_ref().unwrap();
-    if let (Some(access_token), ()) = rbw::actions::edit(
-        access_token,
-        refresh_token,
-        db.user_id.as_deref(),
-        &rbw::api::CipherEdit {
-            id: &entry.id,
-            org_id: entry.org_id.as_deref(),
-            name: &entry.name,
-            data: &parts.data,
-            fields: &parts.fields,
-            notes: Some(&parts.notes),
-            folder_uuid: entry.folder_id.as_deref(),
-            history: &entry.history,
-            key: entry.key.as_deref(),
-            reprompt: entry.master_password_reprompt,
-            favorite: entry.favorite,
-            collection_ids: entry.collection_ids.as_deref(),
-        },
-    )? {
-        db.access_token = Some(access_token);
-        save_db(&db)?;
-    }
+    let fields = parts
+        .fields
+        .into_iter()
+        .enumerate()
+        .filter(|(i, field)| entry.fields.get(*i) != Some(field))
+        .collect();
+    let changes = rbw::update::Changes {
+        notes: Some(Some(parts.notes)),
+        ssh_key: Some(parts.ssh_key),
+        fields,
+        ..Default::default()
+    };
+    save_changes(db, &entry, &changes)
+        .context("failed to save the rotated key")?;
 
     println!("{}", material.public_key);
     std::io::stdout().flush()?;
@@ -2882,6 +2872,21 @@ pub fn ssh_rotate(args: &SshRotateArgs<'_>) -> anyhow::Result<()> {
     })
 }
 
+/// Saves `changes` to an entry, unless it was changed since `entry` was read.
+fn save_changes(
+    db: rbw::db::Db,
+    entry: &rbw::db::Entry,
+    changes: &rbw::update::Changes,
+) -> anyhow::Result<()> {
+    rbw::update::save(
+        &mut AgentBackend { db },
+        &entry.id,
+        entry.revision_date.as_deref(),
+        changes,
+        &rbw::timestamp::format_rfc3339(std::time::SystemTime::now())?,
+    )
+}
+
 pub fn edit(
     name: Needle,
     username: Option<&str>,
@@ -2889,10 +2894,10 @@ pub fn edit(
     ignore_case: bool,
 ) -> anyhow::Result<()> {
     unlock()?;
+    // edit what is on the server, not an older copy of it
+    crate::actions::sync()?;
 
-    let mut db = load_db()?;
-    let access_token = db.access_token.as_ref().unwrap();
-    let refresh_token = db.refresh_token.as_ref().unwrap();
+    let db = load_db()?;
 
     let desc = format!(
         "{}{}",
@@ -2904,35 +2909,19 @@ pub fn edit(
         find_entry(&db, name, username, folder, ignore_case)
             .with_context(|| format!("couldn't find entry for '{desc}'"))?;
 
-    let (data, fields, notes, history) = match &decrypted.data {
-        DecryptedData::Login { password, .. } => edit_login(
-            &entry,
-            password.as_deref(),
-            decrypted.notes.as_deref(),
-        )?,
+    let notes = decrypted.notes.as_deref();
+    let (login, initial, help) = match &decrypted.data {
+        DecryptedData::Login { password, .. } => {
+            let mut initial =
+                format!("{}\n", password.as_deref().unwrap_or(""));
+            if let Some(notes) = notes {
+                write!(initial, "\n{notes}\n").unwrap();
+            }
+            (true, initial, HELP_PW)
+        }
         DecryptedData::SecureNote => {
-            let data = rbw::db::EntryData::SecureNote {};
-
-            let editor_content = decrypted.notes.map_or_else(
-                || "\n".to_string(),
-                |notes| format!("{notes}\n"),
-            );
-            let contents = rbw::edit::edit(&editor_content, HELP_NOTES)?;
-
-            // prepend blank line to be parsed as pw by `parse_editor`
-            let (_, notes) = parse_editor(&format!("\n{contents}\n"));
-
-            let notes = notes
-                .map(|notes| {
-                    crate::actions::encrypt(
-                        &notes,
-                        entry.key.as_deref(),
-                        entry.org_id.as_deref(),
-                    )
-                })
-                .transpose()?;
-
-            (data, entry.fields, notes, entry.history)
+            let initial = format!("{}\n", notes.unwrap_or(""));
+            (false, initial, HELP_NOTES)
         }
         _ => {
             return Err(anyhow::anyhow!(
@@ -2941,28 +2930,23 @@ pub fn edit(
         }
     };
 
-    if let (Some(access_token), ()) = rbw::actions::edit(
-        access_token,
-        refresh_token,
-        db.user_id.as_deref(),
-        &rbw::api::CipherEdit {
-            id: &entry.id,
-            org_id: entry.org_id.as_deref(),
-            name: &entry.name,
-            data: &data,
-            fields: &fields,
-            notes: notes.as_deref(),
-            folder_uuid: entry.folder_id.as_deref(),
-            history: &history,
-            key: entry.key.as_deref(),
-            reprompt: entry.master_password_reprompt,
-            favorite: entry.favorite,
-            collection_ids: entry.collection_ids.as_deref(),
-        },
-    )? {
-        db.access_token = Some(access_token);
-        save_db(&db)?;
+    let edited = rbw::edit::edit(&initial, help)?;
+    let changes = edit_changes_with(login, &initial, &edited, |plaintext| {
+        crate::actions::encrypt(
+            plaintext,
+            entry.key.as_deref(),
+            entry.org_id.as_deref(),
+        )
+    })?;
+    if changes.is_empty() {
+        eprintln!("nothing was changed");
+        return Ok(());
     }
+
+    save_changes(db, &entry, &changes).context(
+        "could not save your edit, and what you typed was discarded; run \
+         `rbw edit` again",
+    )?;
 
     crate::actions::sync()?;
     Ok(())
@@ -3747,88 +3731,35 @@ fn decrypt_cipher(entry: &rbw::db::Entry) -> anyhow::Result<DecryptedCipher> {
     })
 }
 
-type EditResult = (
-    rbw::db::EntryData,
-    Vec<rbw::db::Field>,
-    Option<String>,
-    Vec<rbw::db::HistoryEntry>,
-);
-
-fn edit_login(
-    entry: &rbw::db::Entry,
-    password: Option<&str>,
-    notes: Option<&str>,
-) -> anyhow::Result<EditResult> {
-    let mut contents = format!("{}\n", password.unwrap_or(""));
-    if let Some(notes) = notes {
-        write!(contents, "\n{notes}\n").unwrap();
-    }
-
-    let contents = rbw::edit::edit(&contents, HELP_PW)?;
-
-    let (password, notes) = parse_editor(&contents);
-    let password = password
-        .map(|password| {
-            crate::actions::encrypt(
-                &password,
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            )
-        })
-        .transpose()?;
-    let notes = notes
-        .map(|notes| {
-            crate::actions::encrypt(
-                &notes,
-                entry.key.as_deref(),
-                entry.org_id.as_deref(),
-            )
-        })
-        .transpose()?;
-    let mut history = entry.history.clone();
-    let rbw::db::EntryData::Login {
-        username: entry_username,
-        password: entry_password,
-        uris: entry_uris,
-        totp: entry_totp,
-    } = &entry.data
-    else {
-        unreachable!();
+/// Compares what the editor held with what it returned, and encrypts only
+/// what differs. `login` says whether the first line is a password.
+fn edit_changes_with(
+    login: bool,
+    initial: &str,
+    edited: &str,
+    mut encrypt: impl FnMut(&str) -> anyhow::Result<String>,
+) -> anyhow::Result<rbw::update::Changes> {
+    let parse = |contents: &str| {
+        if login {
+            let (password, notes) = parse_editor(contents);
+            (password.filter(|password| !password.is_empty()), notes)
+        } else {
+            // prepend blank line to be parsed as pw by `parse_editor`
+            (None, parse_editor(&format!("\n{contents}\n")).1)
+        }
     };
+    let (old_password, old_notes) = parse(initial);
+    let (password, notes) = parse(edited);
 
-    if let Some(prev_password) = entry_password.clone() {
-        let new_history_entry = rbw::db::HistoryEntry {
-            last_used_date: rbw::timestamp::format_rfc3339(
-                std::time::SystemTime::now(),
-            )?,
-            password: prev_password,
-        };
-        history.insert(0, new_history_entry);
+    let mut changes = rbw::update::Changes::default();
+    if password != old_password {
+        changes.password =
+            Some(password.map(|password| encrypt(&password)).transpose()?);
     }
-
-    let data = rbw::db::EntryData::Login {
-        username: entry_username.clone(),
-        password,
-        uris: fill_uri_checksums_with(
-            entry_uris,
-            |value| {
-                crate::actions::decrypt(
-                    value,
-                    entry.key.as_deref(),
-                    entry.org_id.as_deref(),
-                )
-            },
-            |plaintext| {
-                crate::actions::encrypt(
-                    plaintext,
-                    entry.key.as_deref(),
-                    entry.org_id.as_deref(),
-                )
-            },
-        )?,
-        totp: entry_totp.clone(),
-    };
-    Ok((data, entry.fields.clone(), notes, history))
+    if notes != old_notes {
+        changes.notes = Some(notes.map(|notes| encrypt(&notes)).transpose()?);
+    }
+    Ok(changes)
 }
 
 /// Encrypts new URIs, each with the checksum official clients require.
@@ -3845,33 +3776,6 @@ fn encrypt_uris_with(
                     uri.as_bytes(),
                 ))?),
             })
-        })
-        .collect()
-}
-
-/// Adds the checksums existing URIs lack. Present ones are kept, even wrong
-/// ones, which are only reported.
-fn fill_uri_checksums_with(
-    uris: &[rbw::db::Uri],
-    mut decrypt: impl FnMut(&str) -> anyhow::Result<String>,
-    mut encrypt: impl FnMut(&str) -> anyhow::Result<String>,
-) -> anyhow::Result<Vec<rbw::db::Uri>> {
-    uris.iter()
-        .map(|uri| {
-            let mut uri = uri.clone();
-            let expected =
-                rbw::rekey::uri_checksum(decrypt(&uri.uri)?.as_bytes());
-            match &uri.checksum {
-                Some(checksum) if !checksum.is_empty() => {
-                    if decrypt(checksum).ok() != Some(expected) {
-                        log::warn!(
-                            "a URI checksum does not match, left unchanged"
-                        );
-                    }
-                }
-                _ => uri.checksum = Some(encrypt(&expected)?),
-            }
-            Ok(uri)
         })
         .collect()
 }
@@ -4271,35 +4175,53 @@ mod test {
     use super::*;
 
     #[test]
-    fn test_edit_keeps_uri_checksums_and_fills_missing_ones() {
-        let encrypt = |s: &str| Ok(format!("enc:{s}"));
-        let decrypt = |s: &str| {
-            s.strip_prefix("enc:")
-                .map(str::to_string)
-                .ok_or_else(|| anyhow::anyhow!("undecryptable"))
-        };
+    fn test_new_uris_get_checksums() {
         let new = super::encrypt_uris_with(
             &[("https://a.invalid".to_string(), None)],
-            encrypt,
+            |s| Ok(format!("enc:{s}")),
         )
         .unwrap();
         let good = rbw::rekey::uri_checksum(b"https://a.invalid");
         assert_eq!(new[0].checksum, Some(format!("enc:{good}")));
+    }
 
-        let uri = |checksum: Option<&str>| rbw::db::Uri {
-            uri: "enc:https://a.invalid".to_string(),
-            match_type: None,
-            checksum: checksum.map(str::to_string),
-        };
-        let filled = super::fill_uri_checksums_with(
-            &[new[0].clone(), uri(None), uri(Some("enc:wrong"))],
-            decrypt,
-            encrypt,
-        )
-        .unwrap();
-        assert_eq!(filled[0], new[0]);
-        assert_eq!(filled[1], new[0]);
-        assert_eq!(filled[2], uri(Some("enc:wrong")));
+    fn changes(
+        login: bool,
+        initial: &str,
+        edited: &str,
+    ) -> rbw::update::Changes {
+        super::edit_changes_with(login, initial, edited, |s| {
+            Ok(format!("enc:{s}"))
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn test_edit_changes_only_what_differs() {
+        let initial = "pw\n\n# kept\nnote\n";
+        let help = "\n# help\n";
+
+        assert!(
+            changes(true, initial, &format!("{initial}{help}")).is_empty()
+        );
+        assert!(changes(true, "\n", "").is_empty());
+        assert!(changes(false, "note\n", &format!("note\n{help}")).is_empty());
+
+        let new = changes(true, initial, "new\n\nnote\n");
+        assert_eq!(new.password, Some(Some("enc:new".to_string())));
+        assert_eq!(new.notes, None);
+
+        let new = changes(true, initial, "pw\n\nother\n");
+        assert_eq!(new.password, None);
+        assert_eq!(new.notes, Some(Some("enc:other".to_string())));
+
+        let new = changes(true, initial, "\n");
+        assert_eq!(new.password, Some(None));
+        assert_eq!(new.notes, Some(None));
+
+        let new = changes(false, "note\n", "first\nsecond\n");
+        assert_eq!(new.password, None);
+        assert_eq!(new.notes, Some(Some("enc:first\nsecond".to_string())));
     }
 
     #[test]
@@ -6190,25 +6112,17 @@ mod test {
             "enc:keep me\n\nRotated 2025-01-02T03:04:05Z: previous \
              fingerprint SHA256:old"
         );
-        let rbw::db::EntryData::SshKey {
-            private_key,
-            public_key,
-            fingerprint,
-        } = &parts.data
-        else {
-            panic!("not an ssh key");
-        };
         assert_eq!(
-            private_key.as_deref(),
-            Some(format!("enc:{}", *material.private_key).as_str())
+            parts.ssh_key.private_key,
+            format!("enc:{}", *material.private_key)
         );
         assert_eq!(
-            public_key.as_deref(),
-            Some(format!("enc:{}", material.public_key).as_str())
+            parts.ssh_key.public_key,
+            format!("enc:{}", material.public_key)
         );
         assert_eq!(
-            fingerprint.as_deref(),
-            Some(format!("enc:{}", material.fingerprint).as_str())
+            parts.ssh_key.fingerprint,
+            format!("enc:{}", material.fingerprint)
         );
         assert!(!parts.notes.contains(&*material.private_key));
         assert!(parts.fields.iter().all(|f| {

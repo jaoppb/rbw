@@ -18,4 +18,5 @@ pub mod pwgen;
 pub mod rekey;
 pub mod sshkey;
 pub mod timestamp;
+pub mod update;
 pub mod wordlist;

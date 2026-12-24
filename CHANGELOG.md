@@ -4,6 +4,16 @@
 
 ### Fixed
 
+* **`rbw edit` and `rbw ssh rotate` no longer delete data rbw does not use.**
+  In v1.16.0 and earlier they saved only the fields rbw knows, so editing a
+  login deleted its passkeys, password revision date and autofill setting.
+  rbw cannot restore them: recover them from a backup or export (#63).
+* `rbw edit` now syncs first, and saves nothing if the entry is changed on the
+  server while you are editing it. It used to overwrite newer changes from a
+  stale local copy (#63).
+* `rbw edit` adds a password history entry only when the password changes, and
+  sends nothing to the server when neither the password nor the notes changed
+  (#63).
 * **Before saving entries in an official Bitwarden client, run
   `rbw migrate keys`** if you used `migrate keys`, `add` or `generate` from
   v1.16.0, or `rbw edit` on an entry with a per-item key. Those left URIs
@@ -25,7 +35,7 @@
   key that has a wrong URI checksum, is left unchanged and reported (#61).
 * `rbw add` and `rbw generate` now send URI checksums, and `rbw edit` keeps
   them and fills in missing ones. A wrong checksum is reported and left as it
-  is (#61). `rbw edit` still drops passkeys and other fields rbw does not use.
+  is (#61).
 * The local vault cache now stores URI checksums, which older versions cannot
   read: run `rbw purge` when downgrading (#61).
 * The release workflow now passes the tag to `tools release notes` as a

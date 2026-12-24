@@ -108,7 +108,7 @@ fn attachments(cipher: &Value) -> anyhow::Result<Vec<Attachment>> {
 
 /// Turns a cipher returned by the server into the body that stores it again
 /// unchanged.
-fn put_body(cipher: &Value) -> anyhow::Result<Value> {
+pub(crate) fn put_body(cipher: &Value) -> anyhow::Result<Value> {
     let mut body = cipher
         .as_object()
         .context("cipher is not an object")?

@@ -818,47 +818,6 @@ struct CiphersPostReq {
     collection_ids: Option<Vec<String>>,
 }
 
-#[derive(serde::Serialize, Debug)]
-struct CiphersPutReq {
-    #[serde(rename = "type")]
-    ty: u32, // XXX what are the valid types?
-    #[serde(rename = "folderId")]
-    folder_id: Option<String>,
-    #[serde(rename = "organizationId")]
-    organization_id: Option<String>,
-    name: String,
-    notes: Option<String>,
-    login: Option<CipherLogin>,
-    card: Option<CipherCard>,
-    identity: Option<CipherIdentity>,
-    fields: Vec<CipherField>,
-    #[serde(rename = "secureNote")]
-    secure_note: Option<CipherSecureNote>,
-    #[serde(rename = "sshKey")]
-    ssh_key: Option<CipherSshKeyReq>,
-    #[serde(rename = "passwordHistory")]
-    password_history: Vec<CiphersPutReqHistory>,
-    #[serde(rename = "encryptedFor")]
-    encrypted_for: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    key: Option<String>,
-    reprompt: CipherRepromptType,
-    favorite: Option<bool>,
-    #[serde(
-        rename = "collectionIds",
-        skip_serializing_if = "Option::is_none"
-    )]
-    collection_ids: Option<Vec<String>>,
-}
-
-#[derive(serde::Serialize, Debug)]
-struct CiphersPutReqHistory {
-    #[serde(rename = "LastUsedDate")]
-    last_used_date: String,
-    #[serde(rename = "Password")]
-    password: String,
-}
-
 #[derive(serde::Deserialize, Debug)]
 struct FoldersRes {
     #[serde(rename = "Data", alias = "data")]
@@ -1328,72 +1287,6 @@ impl Client {
         }
     }
 
-    pub fn edit(
-        &self,
-        access_token: &str,
-        cipher: &CipherEdit<'_>,
-        encrypted_for: &str,
-    ) -> Result<()> {
-        let payloads = entry_data_payloads(cipher.data);
-        let req = CiphersPutReq {
-            ty: entry_data_type(cipher.data),
-            folder_id: cipher
-                .folder_uuid
-                .map(std::string::ToString::to_string),
-            organization_id: cipher
-                .org_id
-                .map(std::string::ToString::to_string),
-            name: cipher.name.to_string(),
-            notes: cipher.notes.map(std::string::ToString::to_string),
-            login: payloads.login,
-            card: payloads.card,
-            identity: payloads.identity,
-            secure_note: payloads.secure_note,
-            ssh_key: payloads.ssh_key,
-            fields: cipher
-                .fields
-                .iter()
-                .map(|field| CipherField {
-                    ty: field.ty,
-                    name: field.name.clone(),
-                    value: field.value.clone(),
-                    linked_id: field.linked_id,
-                })
-                .collect(),
-            password_history: cipher
-                .history
-                .iter()
-                .map(|entry| CiphersPutReqHistory {
-                    last_used_date: entry.last_used_date.clone(),
-                    password: entry.password.clone(),
-                })
-                .collect(),
-            encrypted_for: encrypted_for.to_string(),
-            key: cipher.key.map(std::string::ToString::to_string),
-            reprompt: cipher.reprompt,
-            favorite: cipher.favorite,
-            collection_ids: cipher.collection_ids.map(<[String]>::to_vec),
-        };
-        let client = self.blocking_client()?;
-        let res = client
-            .put(self.api_url(&format!("/ciphers/{}", cipher.id)))
-            .header("Authorization", format!("Bearer {access_token}"))
-            .json(&req)
-            .send()
-            .map_err(|source| Error::Reqwest { source })?;
-        match res.status() {
-            reqwest::StatusCode::OK
-            | reqwest::StatusCode::CREATED
-            | reqwest::StatusCode::NO_CONTENT => Ok(()),
-            reqwest::StatusCode::UNAUTHORIZED => {
-                Err(Error::RequestUnauthorized)
-            }
-            _ => Err(Error::RequestFailed {
-                status: res.status().as_u16(),
-            }),
-        }
-    }
-
     fn checked(
         res: reqwest::Result<reqwest::blocking::Response>,
     ) -> Result<reqwest::blocking::Response> {
@@ -1791,21 +1684,6 @@ pub struct CipherAdd<'a> {
     pub collection_ids: Option<&'a [String]>,
 }
 
-pub struct CipherEdit<'a> {
-    pub id: &'a str,
-    pub org_id: Option<&'a str>,
-    pub name: &'a str,
-    pub data: &'a crate::db::EntryData,
-    pub fields: &'a [crate::db::Field],
-    pub notes: Option<&'a str>,
-    pub folder_uuid: Option<&'a str>,
-    pub history: &'a [crate::db::HistoryEntry],
-    pub key: Option<&'a str>,
-    pub reprompt: CipherRepromptType,
-    pub favorite: Option<bool>,
-    pub collection_ids: Option<&'a [String]>,
-}
-
 #[derive(Default)]
 struct CipherPayloads {
     login: Option<CipherLogin>,
@@ -2059,58 +1937,6 @@ mod tests {
     }
 
     #[test]
-    fn test_ciphers_put_req_serializes_encrypted_for_with_org() {
-        let req = CiphersPutReq {
-            ty: 1,
-            folder_id: None,
-            organization_id: Some("org-uuid-1".to_string()),
-            name: "2.enc".to_string(),
-            notes: None,
-            login: None,
-            card: None,
-            identity: None,
-            fields: vec![],
-            secure_note: None,
-            ssh_key: None,
-            password_history: vec![],
-            encrypted_for: "user-uuid-1".to_string(),
-            key: None,
-            reprompt: CipherRepromptType::None,
-            favorite: None,
-            collection_ids: None,
-        };
-        let value = serde_json::to_value(&req).unwrap();
-        assert_eq!(value["encryptedFor"], "user-uuid-1");
-        assert_eq!(value["organizationId"], "org-uuid-1");
-        assert!(value.get("key").is_none());
-    }
-
-    #[test]
-    fn test_ciphers_put_req_serializes_key_when_present() {
-        let req = CiphersPutReq {
-            ty: 1,
-            folder_id: None,
-            organization_id: None,
-            name: "2.enc".to_string(),
-            notes: None,
-            login: None,
-            card: None,
-            identity: None,
-            fields: vec![],
-            secure_note: None,
-            ssh_key: None,
-            password_history: vec![],
-            encrypted_for: "user-uuid-1".to_string(),
-            key: Some("2.itemkey".to_string()),
-            reprompt: CipherRepromptType::None,
-            favorite: None,
-            collection_ids: None,
-        };
-        let value = serde_json::to_value(&req).unwrap();
-        assert_eq!(value["key"], "2.itemkey");
-    }
-
-    #[test]
     fn test_entry_data_payloads_supports_ssh_key() {
         let data = crate::db::EntryData::SshKey {
             private_key: Some("2.priv".to_string()),
@@ -2242,44 +2068,6 @@ mod tests {
         );
         handle.join().unwrap();
         assert!(matches!(res, Err(Error::RequestFailed { status: 500 })));
-    }
-
-    #[test]
-    fn test_edit_preserves_reprompt_favorite_collections_key() {
-        let (url, handle) = serve_once(204);
-        let client = Client::new(&url, &url, &url, None);
-        let data = ssh_data();
-        let ids = vec!["c1".to_string(), "c2".to_string()];
-        client
-            .edit(
-                "tok",
-                &CipherEdit {
-                    id: "id1",
-                    org_id: Some("org"),
-                    name: "n",
-                    data: &data,
-                    fields: &[],
-                    notes: None,
-                    folder_uuid: None,
-                    history: &[],
-                    key: Some("2.itemkey"),
-                    reprompt: CipherRepromptType::Password,
-                    favorite: Some(true),
-                    collection_ids: Some(&ids),
-                },
-                "uid",
-            )
-            .unwrap();
-        let req = handle.join().unwrap();
-        assert!(req.starts_with("PUT /ciphers/id1 "));
-        assert!(req.to_lowercase().contains("bitwarden-client-name: cli"));
-        let body = body_json(&req);
-        assert_eq!(body["type"], 5);
-        assert_eq!(body["sshKey"]["keyFingerprint"], "2.fp");
-        assert_eq!(body["reprompt"], 1);
-        assert_eq!(body["favorite"], true);
-        assert_eq!(body["collectionIds"], serde_json::json!(["c1", "c2"]));
-        assert_eq!(body["key"], "2.itemkey");
     }
 
     #[test]
