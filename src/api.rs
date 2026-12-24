@@ -522,6 +522,7 @@ impl SyncResCipher {
                                 uri.uri.clone().map(|s| crate::db::Uri {
                                     uri: s,
                                     match_type: uri.match_type,
+                                    checksum: uri.checksum.clone(),
                                 })
                             })
                             .collect()
@@ -619,6 +620,13 @@ struct CipherLoginUri {
     uri: Option<String>,
     #[serde(rename = "Match", alias = "match")]
     match_type: Option<UriMatchType>,
+    #[serde(
+        rename = "uriChecksum",
+        alias = "UriChecksum",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    checksum: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
@@ -1386,6 +1394,152 @@ impl Client {
         }
     }
 
+    fn checked(
+        res: reqwest::Result<reqwest::blocking::Response>,
+    ) -> Result<reqwest::blocking::Response> {
+        let res = res.map_err(|source| Error::Reqwest { source })?;
+        match res.status() {
+            status if status.is_success() => Ok(res),
+            reqwest::StatusCode::UNAUTHORIZED => {
+                Err(Error::RequestUnauthorized)
+            }
+            status => Err(Error::RequestFailed {
+                status: status.as_u16(),
+            }),
+        }
+    }
+
+    fn get_json(
+        &self,
+        access_token: &str,
+        path: &str,
+    ) -> Result<serde_json::Value> {
+        Self::checked(
+            self.blocking_client()?
+                .get(self.api_url(path))
+                .header("Authorization", format!("Bearer {access_token}"))
+                // needed for vaultwarden to include ssh keys
+                .header("Bitwarden-Client-Version", "2024.12.0")
+                .send(),
+        )?
+        .json()
+        .map_err(|source| Error::Reqwest { source })
+    }
+
+    /// All ciphers as the server returns them, including fields rbw does not
+    /// model.
+    pub fn raw_ciphers(
+        &self,
+        access_token: &str,
+    ) -> Result<Vec<serde_json::Value>> {
+        let mut res = self.get_json(access_token, "/sync")?;
+        Ok(res
+            .get_mut("ciphers")
+            .and_then(serde_json::Value::as_array_mut)
+            .map(std::mem::take)
+            .unwrap_or_default())
+    }
+
+    pub fn raw_cipher(
+        &self,
+        access_token: &str,
+        id: &str,
+    ) -> Result<serde_json::Value> {
+        self.get_json(access_token, &format!("/ciphers/{id}"))
+    }
+
+    pub fn put_raw_cipher(
+        &self,
+        access_token: &str,
+        id: &str,
+        body: &serde_json::Value,
+    ) -> Result<()> {
+        Self::checked(
+            self.blocking_client()?
+                .put(self.api_url(&format!("/ciphers/{id}")))
+                .header("Authorization", format!("Bearer {access_token}"))
+                .header("Bitwarden-Client-Version", "2024.12.0")
+                .json(body)
+                .send(),
+        )?;
+        Ok(())
+    }
+
+    /// Returns the encrypted contents of an attachment.
+    pub fn download_attachment(
+        &self,
+        access_token: &str,
+        id: &str,
+        attachment_id: &str,
+    ) -> Result<Vec<u8>> {
+        let res = self.get_json(
+            access_token,
+            &format!("/ciphers/{id}/attachment/{attachment_id}"),
+        )?;
+        let url = res
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(Error::RequestFailed { status: 404 })?;
+        // the url carries its own authorization, and may be on another host
+        Self::checked(self.blocking_client()?.get(url).send())?
+            .bytes()
+            .map(|bytes| bytes.to_vec())
+            .map_err(|source| Error::Reqwest { source })
+    }
+
+    /// Adds an attachment in a single request. `file_name` and `key` must
+    /// already be encrypted.
+    pub fn upload_attachment(
+        &self,
+        access_token: &str,
+        id: &str,
+        file_name: &str,
+        key: &str,
+        data: &[u8],
+    ) -> Result<()> {
+        // cipherstrings cannot contain the boundary, a quote or a newline
+        let boundary = format!("rbw-{}", uuid::Uuid::new_v4());
+        let mut body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; \
+             name=\"key\"\r\n\r\n{key}\r\n--{boundary}\r\n\
+             Content-Disposition: form-data; name=\"data\"; \
+             filename=\"{file_name}\"\r\n\
+             Content-Type: application/octet-stream\r\n\r\n"
+        )
+        .into_bytes();
+        body.extend_from_slice(data);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        Self::checked(
+            self.blocking_client()?
+                .post(self.api_url(&format!("/ciphers/{id}/attachment")))
+                .header("Authorization", format!("Bearer {access_token}"))
+                .header(
+                    "Content-Type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(body)
+                .send(),
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_attachment(
+        &self,
+        access_token: &str,
+        id: &str,
+        attachment_id: &str,
+    ) -> Result<()> {
+        Self::checked(
+            self.blocking_client()?
+                .delete(self.api_url(&format!(
+                    "/ciphers/{id}/attachment/{attachment_id}"
+                )))
+                .header("Authorization", format!("Bearer {access_token}"))
+                .send(),
+        )?;
+        Ok(())
+    }
+
     pub fn remove(&self, access_token: &str, id: &str) -> Result<()> {
         let client = self.blocking_client()?;
         let res = client
@@ -1688,6 +1842,7 @@ fn entry_data_payloads(data: &crate::db::EntryData) -> CipherPayloads {
                         .map(|s| CipherLoginUri {
                             uri: Some(s.uri.clone()),
                             match_type: s.match_type,
+                            checksum: s.checksum.clone(),
                         })
                         .collect(),
                 )

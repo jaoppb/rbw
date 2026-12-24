@@ -39,6 +39,9 @@ impl Entry {
 pub struct Uri {
     pub uri: String,
     pub match_type: Option<crate::api::UriMatchType>,
+    /// Encrypted [`crate::rekey::uri_checksum`] of the URI.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checksum: Option<String>,
 }
 
 // backwards compatibility
@@ -68,6 +71,7 @@ impl<'de> serde::Deserialize<'de> for Uri {
                 Ok(Uri {
                     uri: value.to_string(),
                     match_type: None,
+                    checksum: None,
                 })
             }
 
@@ -80,6 +84,7 @@ impl<'de> serde::Deserialize<'de> for Uri {
             {
                 let mut uri = None;
                 let mut match_type = None;
+                let mut checksum = None;
                 while let Some(key) = map.next_key()? {
                     match key {
                         "uri" => {
@@ -100,10 +105,13 @@ impl<'de> serde::Deserialize<'de> for Uri {
                             }
                             match_type = map.next_value()?;
                         }
+                        "checksum" => {
+                            checksum = map.next_value()?;
+                        }
                         _ => {
                             return Err(serde::de::Error::unknown_field(
                                 key,
-                                &["uri", "match_type"],
+                                &["uri", "match_type", "checksum"],
                             ))
                         }
                     }
@@ -111,7 +119,13 @@ impl<'de> serde::Deserialize<'de> for Uri {
 
                 uri.map_or_else(
                     || Err(serde::de::Error::missing_field("uri")),
-                    |uri| Ok(Self::Value { uri, match_type }),
+                    |uri| {
+                        Ok(Self::Value {
+                            uri,
+                            match_type,
+                            checksum,
+                        })
+                    },
                 )
             }
         }

@@ -190,8 +190,24 @@ pub enum Action {
     GenerateKey {
         org_id: Option<String>,
     },
-    RekeyEntry {
-        entry: crate::db::Entry,
+    RekeyCipher {
+        org_id: Option<String>,
+        cipher: String,
+    },
+    AddUriChecksums {
+        org_id: Option<String>,
+        cipher: String,
+    },
+    Rewrap {
+        org_id: Option<String>,
+        entry_key: Option<String>,
+        values: Vec<String>,
+    },
+    RewrapFile {
+        org_id: Option<String>,
+        entry_key: Option<String>,
+        file_key: Option<String>,
+        data: String,
     },
     /// Require a master password reprompt if the synced entry with this id
     /// has `reprompt = 1`; a no-op otherwise.
@@ -238,9 +254,22 @@ impl std::fmt::Debug for Action {
                 .debug_struct("GenerateKey")
                 .field("org_id", org_id)
                 .finish(),
-            Self::RekeyEntry { entry } => {
-                f.debug_struct("RekeyEntry").field("entry", entry).finish()
-            }
+            Self::RekeyCipher { org_id, .. } => f
+                .debug_struct("RekeyCipher")
+                .field("org_id", org_id)
+                .finish_non_exhaustive(),
+            Self::AddUriChecksums { org_id, .. } => f
+                .debug_struct("AddUriChecksums")
+                .field("org_id", org_id)
+                .finish_non_exhaustive(),
+            Self::Rewrap { org_id, .. } => f
+                .debug_struct("Rewrap")
+                .field("org_id", org_id)
+                .finish_non_exhaustive(),
+            Self::RewrapFile { org_id, .. } => f
+                .debug_struct("RewrapFile")
+                .field("org_id", org_id)
+                .finish_non_exhaustive(),
             Self::Reprompt { entry_id } => f
                 .debug_struct("Reprompt")
                 .field("entry_id", entry_id)
@@ -259,12 +288,34 @@ impl std::fmt::Debug for Action {
 #[serde(tag = "type")]
 pub enum Response {
     Ack,
-    Error { error: String },
-    Decrypt { plaintext: String },
-    Encrypt { cipherstring: String },
-    GenerateKey { key: String },
-    RekeyEntry { entry: crate::db::Entry },
-    Version { version: u32 },
+    Error {
+        error: String,
+    },
+    Decrypt {
+        plaintext: String,
+    },
+    Encrypt {
+        cipherstring: String,
+    },
+    GenerateKey {
+        key: String,
+    },
+    RekeyCipher {
+        cipher: String,
+    },
+    AddUriChecksums {
+        cipher: String,
+        checksums: crate::rekey::UriChecksums,
+    },
+    Rewrap {
+        values: Vec<Option<crate::rekey::Rewrapped>>,
+    },
+    RewrapFile {
+        file: Option<crate::rekey::RewrappedFile>,
+    },
+    Version {
+        version: u32,
+    },
 }
 
 impl std::fmt::Debug for Response {
@@ -285,8 +336,18 @@ impl std::fmt::Debug for Response {
             Self::GenerateKey { key } => {
                 f.debug_struct("GenerateKey").field("key", key).finish()
             }
-            Self::RekeyEntry { entry } => {
-                f.debug_struct("RekeyEntry").field("entry", entry).finish()
+            Self::RekeyCipher { .. } => {
+                f.debug_struct("RekeyCipher").finish_non_exhaustive()
+            }
+            Self::AddUriChecksums { checksums, .. } => f
+                .debug_struct("AddUriChecksums")
+                .field("checksums", checksums)
+                .finish_non_exhaustive(),
+            Self::Rewrap { .. } => {
+                f.debug_struct("Rewrap").finish_non_exhaustive()
+            }
+            Self::RewrapFile { file } => {
+                f.debug_struct("RewrapFile").field("file", file).finish()
             }
             Self::Version { version } => {
                 f.debug_struct("Version").field("version", version).finish()

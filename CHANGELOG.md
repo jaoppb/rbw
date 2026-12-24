@@ -4,6 +4,30 @@
 
 ### Fixed
 
+* **Before saving entries in an official Bitwarden client, run
+  `rbw migrate keys`** if you used `migrate keys`, `add` or `generate` from
+  v1.16.0, or `rbw edit` on an entry with a per-item key. Those left URIs
+  without the checksum official clients require: they hide such URIs, and
+  saving the entry there deletes them from the server. `--dry-run` lists the
+  affected entries. URIs already deleted by such a save cannot be computed
+  again (#61).
+* **v1.16.0 `rbw migrate keys` also left attachments unreadable.** Running
+  `rbw migrate keys` again repairs them. Entries in the trash are only repaired
+  after being restored (#61).
+* **It also deleted data that cannot be restored by rbw:** passkeys, the
+  password revision date and the autofill setting of the login entries it
+  migrated. Recover them from a backup or export made before the migration
+  (#61).
+* `rbw migrate keys` now moves attachments to the new per-item key and keeps
+  every field of the entry, including ones rbw does not use. A file that has no
+  key of its own is re-encrypted and uploaded again, under a new attachment id.
+  An entry with an attachment that cannot be opened, or one without a per-item
+  key that has a wrong URI checksum, is left unchanged and reported (#61).
+* `rbw add` and `rbw generate` now send URI checksums, and `rbw edit` keeps
+  them and fills in missing ones. A wrong checksum is reported and left as it
+  is (#61). `rbw edit` still drops passkeys and other fields rbw does not use.
+* The local vault cache now stores URI checksums, which older versions cannot
+  read: run `rbw purge` when downgrading (#61).
 * The release workflow now passes the tag to `tools release notes` as a
   positional argument, so the GitHub release is created (#57).
 * The release workflow's asset publish job now sets `GH_REPO`, so `gh` can

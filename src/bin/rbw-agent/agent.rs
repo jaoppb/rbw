@@ -187,8 +187,56 @@ async fn handle_request(
             .await?;
             true
         }
-        rbw::protocol::Action::RekeyEntry { entry } => {
-            crate::actions::rekey_entry(sock, state.clone(), entry).await?;
+        rbw::protocol::Action::RekeyCipher { org_id, cipher } => {
+            crate::actions::rekey_cipher(
+                sock,
+                state.clone(),
+                org_id.as_deref(),
+                cipher,
+            )
+            .await?;
+            true
+        }
+        rbw::protocol::Action::AddUriChecksums { org_id, cipher } => {
+            crate::actions::add_uri_checksums(
+                sock,
+                state.clone(),
+                org_id.as_deref(),
+                cipher,
+            )
+            .await?;
+            true
+        }
+        rbw::protocol::Action::Rewrap {
+            org_id,
+            entry_key,
+            values,
+        } => {
+            crate::actions::rewrap(
+                sock,
+                state.clone(),
+                org_id.as_deref(),
+                entry_key.as_deref(),
+                values,
+            )
+            .await?;
+            true
+        }
+        rbw::protocol::Action::RewrapFile {
+            org_id,
+            entry_key,
+            file_key,
+            data,
+        } => {
+            crate::actions::rewrap_file(
+                sock,
+                state.clone(),
+                org_id.as_deref(),
+                entry_key.as_deref(),
+                file_key.as_deref(),
+                data,
+            )
+            .await?;
             true
         }
         rbw::protocol::Action::Reprompt { entry_id } => {
