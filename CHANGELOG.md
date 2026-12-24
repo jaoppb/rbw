@@ -2,37 +2,48 @@
 
 ## [Unreleased]
 
+## [1.16.1] - 2026-12-24
+
+### If you used v1.16.0
+
+Do this in order:
+
+1. Upgrade to v1.16.1.
+2. Until step 3 is done, do not save an affected entry in an official
+   Bitwarden client. Affected entries are those that `migrate keys`, `add` or
+   `generate` of v1.16.0 wrote, and entries with a per-item key that were edited
+   with `rbw edit`. Official clients hide their URIs, and saving such an entry
+   there deletes them from the server.
+3. Run `rbw migrate keys --dry-run` to see what will change, then
+   `rbw migrate keys`. It restores URI checksums and makes attachments readable
+   again. It also gives a per-item key to every other entry that has none.
+   Entries in the trash are skipped, so restore them first.
+4. Recover passkeys, password revision dates and autofill settings from a backup
+   or export made before the loss. rbw cannot restore them.
+
+URIs that an official client already deleted cannot be computed again.
+
 ### Fixed
 
+* **v1.16.0 `rbw migrate keys` deleted data and left attachments unreadable.**
+  It removed passkeys, URI checksums, the password revision date and the
+  autofill setting of the login entries it migrated, and left their attachments
+  under the wrong key. It now keeps every field of the entry, including ones
+  rbw does not use, and moves attachments to the new per-item key. A file that
+  has no key of its own is re-encrypted and uploaded again, under a new
+  attachment id. An entry with an attachment that cannot be opened, or one
+  without a per-item key that has a wrong URI checksum, is left unchanged and
+  reported. Running it again repairs what v1.16.0 left behind (#61).
 * **`rbw edit` and `rbw ssh rotate` no longer delete data rbw does not use.**
   In v1.16.0 and earlier they saved only the fields rbw knows, so editing a
-  login deleted its passkeys, password revision date and autofill setting.
-  rbw cannot restore them: recover them from a backup or export (#63).
+  login deleted its passkeys, password revision date and autofill setting
+  (#63).
 * `rbw edit` now syncs first, and saves nothing if the entry is changed on the
   server while you are editing it. It used to overwrite newer changes from a
   stale local copy (#63).
 * `rbw edit` adds a password history entry only when the password changes, and
   sends nothing to the server when neither the password nor the notes changed
   (#63).
-* **Before saving entries in an official Bitwarden client, run
-  `rbw migrate keys`** if you used `migrate keys`, `add` or `generate` from
-  v1.16.0, or `rbw edit` on an entry with a per-item key. Those left URIs
-  without the checksum official clients require: they hide such URIs, and
-  saving the entry there deletes them from the server. `--dry-run` lists the
-  affected entries. URIs already deleted by such a save cannot be computed
-  again (#61).
-* **v1.16.0 `rbw migrate keys` also left attachments unreadable.** Running
-  `rbw migrate keys` again repairs them. Entries in the trash are only repaired
-  after being restored (#61).
-* **It also deleted data that cannot be restored by rbw:** passkeys, the
-  password revision date and the autofill setting of the login entries it
-  migrated. Recover them from a backup or export made before the migration
-  (#61).
-* `rbw migrate keys` now moves attachments to the new per-item key and keeps
-  every field of the entry, including ones rbw does not use. A file that has no
-  key of its own is re-encrypted and uploaded again, under a new attachment id.
-  An entry with an attachment that cannot be opened, or one without a per-item
-  key that has a wrong URI checksum, is left unchanged and reported (#61).
 * `rbw add` and `rbw generate` now send URI checksums, and `rbw edit` keeps
   them and fills in missing ones. A wrong checksum is reported and left as it
   is (#61).
@@ -734,6 +745,7 @@ local vault with the necessary new data.*
 
 * Initial release
 
-[Unreleased]: https://github.com/jaoppb/rbw/compare/v1.16.0...HEAD
+[Unreleased]: https://github.com/jaoppb/rbw/compare/v1.16.1...HEAD
+[1.16.1]: https://github.com/jaoppb/rbw/compare/v1.16.0...v1.16.1
 [1.16.0]: https://github.com/jaoppb/rbw/compare/v1.15.0...v1.16.0
 [1.15.0]: https://github.com/doy/rbw/releases/tag/1.15.0
