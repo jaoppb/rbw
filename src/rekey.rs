@@ -121,13 +121,104 @@ fn reencrypt_strings(
     Ok(())
 }
 
-/// Gives a cipher, as returned by the server, a per-item key and re-encrypts
-/// every encrypted string in it, including ones rbw does not otherwise know
-/// about. Attachments are not touched.
+/// The checksum official clients expect next to a URI, before encryption.
+/// They hide a URI of an entry with a per-item key unless it is right.
+pub fn uri_checksum(uri: &[u8]) -> String {
+    digest(uri)
+}
+
+/// What [`add_uri_checksums`] found.
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, Copy, Default,
+)]
+pub struct UriChecksums {
+    /// URIs that had no checksum and were given one.
+    pub added: usize,
+    /// URIs whose checksum does not match, which are left as they are.
+    pub wrong: usize,
+}
+
+fn decrypt_string(
+    value: &str,
+    keys: &crate::locked::Keys,
+) -> Result<Vec<u8>> {
+    crate::cipherstring::CipherString::new(value)?
+        .decrypt_symmetric(keys, None)
+}
+
+/// Gives every login URI of a cipher that lacks a checksum one, encrypted
+/// with the cipher's current key.
+pub fn add_uri_checksums(
+    cipher: &mut serde_json::Value,
+    keys: &crate::locked::Keys,
+) -> Result<UriChecksums> {
+    let item_keys = cipher
+        .get("key")
+        .and_then(serde_json::Value::as_str)
+        .map(|key| unwrap_key(keys, key))
+        .transpose()?;
+    let target = item_keys.as_ref().unwrap_or(keys);
+    let mut res = UriChecksums::default();
+
+    let uris = cipher
+        .get_mut("login")
+        .and_then(|login| login.get_mut("uris"))
+        .and_then(serde_json::Value::as_array_mut);
+    for uri in uris.into_iter().flatten() {
+        let Some(map) = uri.as_object_mut() else {
+            continue;
+        };
+        let Some(encrypted) =
+            map.get("uri").and_then(serde_json::Value::as_str)
+        else {
+            continue;
+        };
+        let mut plaintext = decrypt_string(encrypted, target)?;
+        let expected = uri_checksum(&plaintext);
+        plaintext.zeroize();
+
+        if let Some(checksum) = map
+            .get("uriChecksum")
+            .and_then(serde_json::Value::as_str)
+            .filter(|checksum| !checksum.is_empty())
+        {
+            let matches = decrypt_string(checksum, target)
+                .is_ok_and(|checksum| checksum == expected.as_bytes());
+            if !matches {
+                res.wrong += 1;
+            }
+        } else {
+            let encrypted =
+                crate::cipherstring::CipherString::encrypt_symmetric(
+                    target,
+                    expected.as_bytes(),
+                )?;
+            map.insert(
+                "uriChecksum".to_string(),
+                encrypted.to_string().into(),
+            );
+            res.added += 1;
+        }
+    }
+
+    Ok(res)
+}
+
+/// Gives a cipher, as returned by the server, a per-item key.
+///
+/// Every encrypted string in it is re-encrypted, including ones rbw does not
+/// otherwise know about. URIs without a checksum get one. Attachments are not touched.
 pub fn rekey_cipher(
     cipher: &mut serde_json::Value,
     keys: &crate::locked::Keys,
 ) -> Result<()> {
+    if cipher.get("key").is_none_or(serde_json::Value::is_null)
+        && add_uri_checksums(cipher, keys)?.wrong > 0
+    {
+        return Err(Error::InvalidCipherString {
+            reason: "a URI checksum does not match".to_string(),
+        });
+    }
     let Some(map) = cipher.as_object_mut() else {
         return Err(Error::InvalidCipherString {
             reason: "cipher is not an object".to_string(),
@@ -312,6 +403,15 @@ mod tests {
             let mut cipher = serde_json::json!({ "name": value });
             assert!(rekey_cipher(&mut cipher, &user).is_err());
         }
+    }
+
+    #[test]
+    fn test_uri_checksum_matches_the_official_client() {
+        // test vector from bitwarden/sdk-internal
+        assert_eq!(
+            uri_checksum(b"https://test.com"),
+            "OWk2vQvwYD1nhLZdA+ltrpBWbDa2JmHyjUEWxRZSS8w="
+        );
     }
 
     #[test]

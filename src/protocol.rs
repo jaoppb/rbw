@@ -194,6 +194,10 @@ pub enum Action {
         org_id: Option<String>,
         cipher: String,
     },
+    AddUriChecksums {
+        org_id: Option<String>,
+        cipher: String,
+    },
     Rewrap {
         org_id: Option<String>,
         entry_key: Option<String>,
@@ -254,6 +258,10 @@ impl std::fmt::Debug for Action {
                 .debug_struct("RekeyCipher")
                 .field("org_id", org_id)
                 .finish_non_exhaustive(),
+            Self::AddUriChecksums { org_id, .. } => f
+                .debug_struct("AddUriChecksums")
+                .field("org_id", org_id)
+                .finish_non_exhaustive(),
             Self::Rewrap { org_id, .. } => f
                 .debug_struct("Rewrap")
                 .field("org_id", org_id)
@@ -295,6 +303,10 @@ pub enum Response {
     RekeyCipher {
         cipher: String,
     },
+    AddUriChecksums {
+        cipher: String,
+        checksums: crate::rekey::UriChecksums,
+    },
     Rewrap {
         values: Vec<Option<crate::rekey::Rewrapped>>,
     },
@@ -327,6 +339,10 @@ impl std::fmt::Debug for Response {
             Self::RekeyCipher { .. } => {
                 f.debug_struct("RekeyCipher").finish_non_exhaustive()
             }
+            Self::AddUriChecksums { checksums, .. } => f
+                .debug_struct("AddUriChecksums")
+                .field("checksums", checksums)
+                .finish_non_exhaustive(),
             Self::Rewrap { .. } => {
                 f.debug_struct("Rewrap").finish_non_exhaustive()
             }

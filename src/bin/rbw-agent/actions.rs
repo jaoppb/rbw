@@ -801,6 +801,27 @@ pub async fn rekey_cipher(
     Ok(())
 }
 
+pub async fn add_uri_checksums(
+    sock: &mut crate::sock::Sock,
+    state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,
+    org_id: Option<&str>,
+    cipher: &str,
+) -> anyhow::Result<()> {
+    let mut cipher: serde_json::Value =
+        serde_json::from_str(cipher).context("failed to parse cipher")?;
+    let state = state.lock().await;
+    let checksums =
+        rbw::rekey::add_uri_checksums(&mut cipher, org_keys(&state, org_id)?)
+            .context("failed to compute URI checksums")?;
+    sock.send(&rbw::protocol::Response::AddUriChecksums {
+        cipher: cipher.to_string(),
+        checksums,
+    })
+    .await?;
+
+    Ok(())
+}
+
 pub async fn rewrap(
     sock: &mut crate::sock::Sock,
     state: std::sync::Arc<tokio::sync::Mutex<crate::state::State>>,

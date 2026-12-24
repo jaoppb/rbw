@@ -522,6 +522,7 @@ impl SyncResCipher {
                                 uri.uri.clone().map(|s| crate::db::Uri {
                                     uri: s,
                                     match_type: uri.match_type,
+                                    checksum: uri.checksum.clone(),
                                 })
                             })
                             .collect()
@@ -619,6 +620,13 @@ struct CipherLoginUri {
     uri: Option<String>,
     #[serde(rename = "Match", alias = "match")]
     match_type: Option<UriMatchType>,
+    #[serde(
+        rename = "uriChecksum",
+        alias = "UriChecksum",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    checksum: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
@@ -1834,6 +1842,7 @@ fn entry_data_payloads(data: &crate::db::EntryData) -> CipherPayloads {
                         .map(|s| CipherLoginUri {
                             uri: Some(s.uri.clone()),
                             match_type: s.match_type,
+                            checksum: s.checksum.clone(),
                         })
                         .collect(),
                 )

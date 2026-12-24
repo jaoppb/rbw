@@ -1,4 +1,5 @@
-//! Migration of entries to per-item keys, keeping attachments readable.
+//! Migration of entries to per-item keys, keeping attachments readable and
+//! URIs visible.
 //!
 //! The order of the writes is chosen so that stopping after any of them leaves
 //! every file readable by a later run:
@@ -11,8 +12,12 @@
 //! 3. The replaced files are deleted.
 //! 4. The entry gets its per-item key, and then the attachments are wrapped
 //!    with it. If this stops half way, step 2 of a later run finishes it.
+//!
+//! Official clients hide a URI of an entry with a per-item key unless it has
+//! the right checksum. Missing ones are added together with the key, or
+//! afterwards on entries that already have one.
 
-use crate::rekey::{Rewrapped, RewrappedFile};
+use crate::rekey::{Rewrapped, RewrappedFile, UriChecksums};
 
 use anyhow::Context as _;
 use serde_json::Value;
@@ -41,6 +46,11 @@ pub trait Backend {
     /// The decrypted name of an entry, for messages.
     fn label(&mut self, cipher: &Value) -> String;
     fn rekey(&mut self, cipher: &Value) -> anyhow::Result<Value>;
+    /// The cipher with every missing URI checksum filled in.
+    fn add_uri_checksums(
+        &mut self,
+        cipher: &Value,
+    ) -> anyhow::Result<(Value, UriChecksums)>;
     fn rewrap(
         &mut self,
         org_id: Option<&str>,
@@ -60,7 +70,8 @@ pub trait Backend {
 pub struct Summary {
     /// Entries given a per-item key.
     pub migrated: usize,
-    /// Entries that had a key, whose attachments were fixed.
+    /// Entries that had a key, whose attachments or URI checksums were
+    /// fixed.
     pub repaired: usize,
     pub failed: usize,
 }
@@ -126,6 +137,15 @@ struct Plan {
     replacements: Vec<Replacement>,
     /// Number of attachments whose key or name is under the wrong key.
     broken: usize,
+    uris: UriChecksums,
+}
+
+fn has_uris(cipher: &Value) -> bool {
+    cipher
+        .get("login")
+        .and_then(|login| login.get("uris"))
+        .and_then(Value::as_array)
+        .is_some_and(|uris| !uris.is_empty())
 }
 
 /// Reads everything that has to be opened, without writing anything. Fails if
@@ -135,6 +155,16 @@ fn plan<B: Backend>(backend: &mut B, cipher: &Value) -> anyhow::Result<Plan> {
     let org_id = str_field(cipher, "organizationId");
     let entry_key = str_field(cipher, "key");
     let mut plan = Plan::default();
+
+    if has_uris(cipher) {
+        plan.uris = backend.add_uri_checksums(cipher)?.1;
+        // without a key the URI still shows; with one it would be hidden
+        anyhow::ensure!(
+            entry_key.is_some() || plan.uris.wrong == 0,
+            "{} URI checksum(s) do not match",
+            plan.uris.wrong
+        );
+    }
 
     for attachment in attachments(cipher)? {
         let mut values = vec![attachment.file_name.clone()];
@@ -185,6 +215,9 @@ fn describe(entry_key: Option<&str>, plan: &Plan) -> String {
     }
     if plan.broken > 0 {
         actions.push(format!("repair {} attachment(s)", plan.broken));
+    }
+    if plan.uris.added > 0 {
+        actions.push(format!("add {} URI checksum(s)", plan.uris.added));
     }
     actions.join(", ")
 }
@@ -349,6 +382,22 @@ fn add_item_key<B: Backend>(backend: &mut B, id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Adds missing URI checksums to an entry that already has its key.
+fn repair_uris<B: Backend>(backend: &mut B, id: &str) -> anyhow::Result<()> {
+    let cipher = backend.get(id)?;
+    let (repaired, checksums) = backend.add_uri_checksums(&cipher)?;
+    if checksums.added == 0 {
+        return Ok(());
+    }
+    backend.put(id, &put_body(&repaired)?)?;
+    let stored = backend.get(id)?;
+    anyhow::ensure!(
+        backend.add_uri_checksums(&stored)?.1.added == 0,
+        "the server did not store the URI checksums"
+    );
+    Ok(())
+}
+
 fn apply<B: Backend>(
     backend: &mut B,
     cipher: &Value,
@@ -368,6 +417,9 @@ fn apply<B: Backend>(
             .delete(id, &replacement.original)
             .context("failed to delete the replaced file")?;
     }
+    if keyed && plan.uris.added > 0 {
+        repair_uris(backend, id)?;
+    }
     if !keyed {
         add_item_key(backend, id)?;
         rewrap_attachments(backend, id)?;
@@ -381,9 +433,11 @@ fn is_supported(cipher: &Value) -> bool {
         && matches!(cipher.get("type").and_then(Value::as_u64), Some(1..=5))
 }
 
-/// Gives every entry without a per-item key one, and repairs attachments that
-/// an earlier migration left under the account key. With `dry_run`, only
-/// reports what would be done.
+/// Gives every entry without a per-item key one, and repairs broken ones.
+///
+/// Repairs cover attachments that an earlier migration left under the account
+/// key, and missing URI checksums. With `dry_run`, only reports what would be
+/// done.
 pub fn migrate_keys<B: Backend>(
     backend: &mut B,
     dry_run: bool,
@@ -398,7 +452,7 @@ pub fn migrate_keys<B: Backend>(
         let entry_key = str_field(&cipher, "key");
         let has_attachments =
             attachments(&cipher).map_or(true, |a| !a.is_empty());
-        if entry_key.is_some() && !has_attachments {
+        if entry_key.is_some() && !has_attachments && !has_uris(&cipher) {
             continue;
         }
         let id = str_field(&cipher, "id")
@@ -407,9 +461,20 @@ pub fn migrate_keys<B: Backend>(
         let label = backend.label(&cipher);
 
         let res = plan(backend, &cipher).and_then(|plan| {
+            if plan.uris.wrong > 0 {
+                let message = format!(
+                    "{} URI checksum(s) do not match, left unchanged",
+                    plan.uris.wrong
+                );
+                log::warn!("{id} ({label}): {message}");
+                if dry_run {
+                    writeln!(out, "{id}\t{label}\t{message}")?;
+                }
+            }
             if entry_key.is_some()
                 && plan.broken == 0
                 && plan.replacements.is_empty()
+                && plan.uris.added == 0
             {
                 return Ok(false);
             }

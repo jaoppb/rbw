@@ -1541,15 +1541,9 @@ pub fn add(
     let notes = notes
         .map(|notes| crate::actions::encrypt(&notes, Some(&entry_key), None))
         .transpose()?;
-    let uris: Vec<_> = uris
-        .iter()
-        .map(|uri| {
-            Ok(rbw::db::Uri {
-                uri: crate::actions::encrypt(&uri.0, Some(&entry_key), None)?,
-                match_type: uri.1,
-            })
-        })
-        .collect::<anyhow::Result<_>>()?;
+    let uris = encrypt_uris_with(uris, |plaintext| {
+        crate::actions::encrypt(plaintext, Some(&entry_key), None)
+    })?;
 
     let mut folder_id = None;
     if let Some(folder_name) = folder {
@@ -1647,19 +1641,9 @@ pub fn generate(
             .transpose()?;
         let password =
             crate::actions::encrypt(&password, Some(&entry_key), None)?;
-        let uris: Vec<_> = uris
-            .iter()
-            .map(|uri| {
-                Ok(rbw::db::Uri {
-                    uri: crate::actions::encrypt(
-                        &uri.0,
-                        Some(&entry_key),
-                        None,
-                    )?,
-                    match_type: uri.1,
-                })
-            })
-            .collect::<anyhow::Result<_>>()?;
+        let uris = encrypt_uris_with(uris, |plaintext| {
+            crate::actions::encrypt(plaintext, Some(&entry_key), None)
+        })?;
 
         let mut folder_id = None;
         if let Some(folder_name) = folder {
@@ -3145,6 +3129,18 @@ impl rbw::migrate::Backend for AgentBackend {
         )
     }
 
+    fn add_uri_checksums(
+        &mut self,
+        cipher: &serde_json::Value,
+    ) -> anyhow::Result<(serde_json::Value, rbw::rekey::UriChecksums)> {
+        crate::actions::add_uri_checksums(
+            cipher
+                .get("organizationId")
+                .and_then(serde_json::Value::as_str),
+            cipher,
+        )
+    }
+
     fn rewrap(
         &mut self,
         org_id: Option<&str>,
@@ -3813,10 +3809,71 @@ fn edit_login(
     let data = rbw::db::EntryData::Login {
         username: entry_username.clone(),
         password,
-        uris: entry_uris.clone(),
+        uris: fill_uri_checksums_with(
+            entry_uris,
+            |value| {
+                crate::actions::decrypt(
+                    value,
+                    entry.key.as_deref(),
+                    entry.org_id.as_deref(),
+                )
+            },
+            |plaintext| {
+                crate::actions::encrypt(
+                    plaintext,
+                    entry.key.as_deref(),
+                    entry.org_id.as_deref(),
+                )
+            },
+        )?,
         totp: entry_totp.clone(),
     };
     Ok((data, entry.fields.clone(), notes, history))
+}
+
+/// Encrypts new URIs, each with the checksum official clients require.
+fn encrypt_uris_with(
+    uris: &[(String, Option<rbw::api::UriMatchType>)],
+    mut encrypt: impl FnMut(&str) -> anyhow::Result<String>,
+) -> anyhow::Result<Vec<rbw::db::Uri>> {
+    uris.iter()
+        .map(|(uri, match_type)| {
+            Ok(rbw::db::Uri {
+                uri: encrypt(uri)?,
+                match_type: *match_type,
+                checksum: Some(encrypt(&rbw::rekey::uri_checksum(
+                    uri.as_bytes(),
+                ))?),
+            })
+        })
+        .collect()
+}
+
+/// Adds the checksums existing URIs lack. Present ones are kept, even wrong
+/// ones, which are only reported.
+fn fill_uri_checksums_with(
+    uris: &[rbw::db::Uri],
+    mut decrypt: impl FnMut(&str) -> anyhow::Result<String>,
+    mut encrypt: impl FnMut(&str) -> anyhow::Result<String>,
+) -> anyhow::Result<Vec<rbw::db::Uri>> {
+    uris.iter()
+        .map(|uri| {
+            let mut uri = uri.clone();
+            let expected =
+                rbw::rekey::uri_checksum(decrypt(&uri.uri)?.as_bytes());
+            match &uri.checksum {
+                Some(checksum) if !checksum.is_empty() => {
+                    if decrypt(checksum).ok() != Some(expected) {
+                        log::warn!(
+                            "a URI checksum does not match, left unchanged"
+                        );
+                    }
+                }
+                _ => uri.checksum = Some(encrypt(&expected)?),
+            }
+            Ok(uri)
+        })
+        .collect()
 }
 
 fn decrypt_entry_data(entry: &rbw::db::Entry) -> DecryptedData {
@@ -4212,6 +4269,38 @@ fn display_field(name: &str, field: Option<&str>, clipboard: bool) -> bool {
 #[allow(clippy::too_many_lines)]
 mod test {
     use super::*;
+
+    #[test]
+    fn test_edit_keeps_uri_checksums_and_fills_missing_ones() {
+        let encrypt = |s: &str| Ok(format!("enc:{s}"));
+        let decrypt = |s: &str| {
+            s.strip_prefix("enc:")
+                .map(str::to_string)
+                .ok_or_else(|| anyhow::anyhow!("undecryptable"))
+        };
+        let new = super::encrypt_uris_with(
+            &[("https://a.invalid".to_string(), None)],
+            encrypt,
+        )
+        .unwrap();
+        let good = rbw::rekey::uri_checksum(b"https://a.invalid");
+        assert_eq!(new[0].checksum, Some(format!("enc:{good}")));
+
+        let uri = |checksum: Option<&str>| rbw::db::Uri {
+            uri: "enc:https://a.invalid".to_string(),
+            match_type: None,
+            checksum: checksum.map(str::to_string),
+        };
+        let filled = super::fill_uri_checksums_with(
+            &[new[0].clone(), uri(None), uri(Some("enc:wrong"))],
+            decrypt,
+            encrypt,
+        )
+        .unwrap();
+        assert_eq!(filled[0], new[0]);
+        assert_eq!(filled[1], new[0]);
+        assert_eq!(filled[2], uri(Some("enc:wrong")));
+    }
 
     #[test]
     fn test_find_entry() {
@@ -5544,6 +5633,7 @@ mod test {
                     uris: uris
                         .iter()
                         .map(|(_, match_type)| rbw::db::Uri {
+                            checksum: None,
                             uri: "this is the encrypted uri".to_string(),
                             match_type: *match_type,
                         })

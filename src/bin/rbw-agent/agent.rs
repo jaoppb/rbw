@@ -197,6 +197,16 @@ async fn handle_request(
             .await?;
             true
         }
+        rbw::protocol::Action::AddUriChecksums { org_id, cipher } => {
+            crate::actions::add_uri_checksums(
+                sock,
+                state.clone(),
+                org_id.as_deref(),
+                cipher,
+            )
+            .await?;
+            true
+        }
         rbw::protocol::Action::Rewrap {
             org_id,
             entry_key,

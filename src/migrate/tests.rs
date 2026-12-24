@@ -4,7 +4,7 @@ use super::*;
 
 use crate::cipherstring::CipherString;
 use crate::locked::Keys;
-use crate::rekey::{encrypt_file, generate_item_key};
+use crate::rekey::{encrypt_file, generate_item_key, uri_checksum};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -196,7 +196,13 @@ impl Server {
                     "password": e("hunter2"),
                     "passwordRevisionDate": "2025-01-01T00:00:00.000000Z",
                     "autofillOnPageLoad": true,
-                    "uris": [{ "uri": e("u"), "uriChecksum": e("sum") }],
+                    "uris": [
+                        {
+                            "uri": e("u"),
+                            "uriChecksum": e(&uri_checksum(b"u")),
+                        },
+                        { "uri": e("v"), "uriChecksum": null },
+                    ],
                     "fido2Credentials": [{
                         "credentialId": e("cred"),
                         "keyValue": e("private"),
@@ -251,6 +257,9 @@ impl Server {
         let cipher = self.ciphers.get_mut(id).unwrap();
         crate::rekey::rekey_cipher(cipher, &vault_keys(org_id.as_deref()))
             .unwrap();
+        for uri in cipher["login"]["uris"].as_array_mut().unwrap() {
+            uri.as_object_mut().unwrap().remove("uriChecksum");
+        }
     }
 
     /// What official clients can open: every file, by name.
@@ -371,6 +380,16 @@ impl Backend for Server {
         Ok(cipher)
     }
 
+    fn add_uri_checksums(
+        &mut self,
+        cipher: &Value,
+    ) -> anyhow::Result<(Value, UriChecksums)> {
+        let mut cipher = cipher.clone();
+        let vault = vault_keys(str_field(&cipher, "organizationId"));
+        let checksums = crate::rekey::add_uri_checksums(&mut cipher, &vault)?;
+        Ok((cipher, checksums))
+    }
+
     fn rewrap(
         &mut self,
         org_id: Option<&str>,
@@ -433,7 +452,14 @@ fn assert_entry_keyed(server: &Server, id: &str) {
         (&cipher["somethingNew"]["nested"][0], "unmodelled"),
         (&login["password"], "hunter2"),
         (&login["uris"][0]["uri"], "u"),
-        (&login["uris"][0]["uriChecksum"], "sum"),
+        (
+            &login["uris"][0]["uriChecksum"],
+            uri_checksum(b"u").as_str(),
+        ),
+        (
+            &login["uris"][1]["uriChecksum"],
+            uri_checksum(b"v").as_str(),
+        ),
         (&login["fido2Credentials"][0]["credentialId"], "cred"),
         (&login["fido2Credentials"][0]["keyValue"], "private"),
         (&cipher["passwordHistory"][0]["password"], "old"),
@@ -474,7 +500,9 @@ fn test_repairs_entry_broken_by_1_16_0() {
     assert_eq!((summary.migrated, summary.repaired), (0, 1));
     assert_eq!(server.ciphers["e"]["key"], key);
     server.assert_all_open();
-    assert_eq!(server.writes, ["put"]);
+    assert_entry_keyed(&server, "e");
+    // one request for the attachment, one for the URI checksums
+    assert_eq!(server.writes, ["put", "put"]);
 }
 
 #[test]
@@ -520,6 +548,9 @@ fn test_interruption_after_every_write_is_recovered() {
         server.die_after = None;
         assert_eq!(server.migrate().failed, 0, "after {die_after} writes");
         server.assert_all_open();
+        for id in server.ciphers.keys() {
+            assert_entry_keyed(&server, id);
+        }
     }
 }
 
@@ -578,12 +609,64 @@ fn test_dry_run_reports_without_writing() {
     assert_eq!(server.writes.len(), 0);
     assert!(out.contains(
         "personal\tpersonal\tadd a per-item key, re-encrypt and upload \
-         again 1 attachment(s)"
+         again 1 attachment(s), add 1 URI checksum(s)"
     ));
-    assert!(out.contains("plain\tplain\tadd a per-item key\n"));
+    assert!(out.contains(
+        "plain\tplain\tadd a per-item key, add 1 URI checksum(s)\n"
+    ));
     assert!(out.contains(
         "broken\tbroken\tre-encrypt and upload again 1 attachment(s), \
-         repair 2 attachment(s)"
+         repair 2 attachment(s), add 2 URI checksum(s)"
     ));
     assert!(out.ends_with("would migrate 3 entries and repair 2\n"));
+}
+
+#[test]
+fn test_repairs_uri_checksums_without_attachments() {
+    let mut server = Server::default();
+    server.entry("e", None);
+    server.migrate_like_1_16_0("e");
+
+    let (summary, out) = server.run(true);
+    assert_eq!(summary.unwrap().repaired, 1);
+    assert!(out.contains("e\te\tadd 2 URI checksum(s)\n"));
+    assert_eq!(server.writes.len(), 0);
+
+    assert_eq!(server.migrate().repaired, 1);
+    assert_entry_keyed(&server, "e");
+    server.writes.clear();
+    assert_eq!(server.migrate(), Summary::default());
+    assert_eq!(server.writes.len(), 0);
+}
+
+#[test]
+fn test_wrong_uri_checksum_is_reported_and_left_alone() {
+    let mut server = Server::default();
+    for id in ["keyed", "unkeyed"] {
+        server.entry(id, None);
+    }
+    server.migrate_like_1_16_0("keyed");
+    for id in ["keyed", "unkeyed"] {
+        let key = target(&server.ciphers[id]);
+        server.ciphers.get_mut(id).unwrap()["login"]["uris"][0]
+            ["uriChecksum"] = enc(&key, b"wrong").into();
+    }
+    let unkeyed = server.ciphers["unkeyed"].clone();
+    let wrong =
+        server.ciphers["keyed"]["login"]["uris"][0]["uriChecksum"].clone();
+
+    let (summary, out) = server.run(true);
+    assert_eq!(summary.unwrap().failed, 1);
+    assert!(out.contains(
+        "keyed\tkeyed\t1 URI checksum(s) do not match, left unchanged"
+    ));
+
+    let summary = server.migrate();
+
+    // adding a key to the unkeyed one would hide its URI
+    assert_eq!((summary.repaired, summary.failed), (1, 1));
+    assert_eq!(server.ciphers["unkeyed"], unkeyed);
+    let uris = &server.ciphers["keyed"]["login"]["uris"];
+    assert_eq!(uris[0]["uriChecksum"], wrong);
+    assert!(uris[1]["uriChecksum"].is_string());
 }

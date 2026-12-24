@@ -178,6 +178,22 @@ pub fn rekey_cipher(
     }
 }
 
+pub fn add_uri_checksums(
+    org_id: Option<&str>,
+    cipher: &serde_json::Value,
+) -> anyhow::Result<(serde_json::Value, rbw::rekey::UriChecksums)> {
+    let res = request(rbw::protocol::Action::AddUriChecksums {
+        org_id: org_id.map(str::to_string),
+        cipher: cipher.to_string(),
+    })?;
+    match res {
+        rbw::protocol::Response::AddUriChecksums { cipher, checksums } => {
+            Ok((serde_json::from_str(&cipher)?, checksums))
+        }
+        _ => Err(anyhow::anyhow!("unexpected message: {res:?}")),
+    }
+}
+
 pub fn rewrap(
     org_id: Option<&str>,
     entry_key: Option<&str>,
