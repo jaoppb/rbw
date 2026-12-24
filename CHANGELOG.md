@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.16.1] - 2026-12-24
+
 ### Fixed
 
 * **`rbw edit` and `rbw ssh rotate` no longer delete data rbw does not use.**
@@ -734,6 +736,7 @@ local vault with the necessary new data.*
 
 * Initial release
 
-[Unreleased]: https://github.com/jaoppb/rbw/compare/v1.16.0...HEAD
+[Unreleased]: https://github.com/jaoppb/rbw/compare/v1.16.1...HEAD
+[1.16.1]: https://github.com/jaoppb/rbw/compare/v1.16.0...v1.16.1
 [1.16.0]: https://github.com/jaoppb/rbw/compare/v1.15.0...v1.16.0
 [1.15.0]: https://github.com/doy/rbw/releases/tag/1.15.0
