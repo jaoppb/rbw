@@ -295,6 +295,27 @@ fn remove_once(access_token: &str, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Runs `f` with an API client, refreshing the access token if it expired.
+/// The new access token is returned when that happened.
+pub fn with_client<F, T>(
+    access_token: &str,
+    refresh_token: &str,
+    f: F,
+) -> Result<(Option<String>, T)>
+where
+    F: Fn(&crate::api::Client, &str) -> Result<T>,
+{
+    let (client, _) = api_client()?;
+    with_exchange_refresh_token(access_token, refresh_token, |access_token| {
+        f(&client, access_token)
+    })
+}
+
+/// The id of the logged in user, needed for `encryptedFor`.
+pub fn user_id(known: Option<&str>, access_token: &str) -> Result<String> {
+    resolve_user_id(known, access_token)
+}
+
 pub type FolderList = Vec<(String, String)>;
 
 pub fn list_folders(

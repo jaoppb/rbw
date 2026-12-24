@@ -149,21 +149,65 @@ pub fn generate_key(org_id: Option<&str>) -> anyhow::Result<String> {
     }
 }
 
-pub fn rekey_entry(entry: &rbw::db::Entry) -> anyhow::Result<rbw::db::Entry> {
+fn request(
+    action: rbw::protocol::Action,
+) -> anyhow::Result<rbw::protocol::Response> {
     let mut sock = connect()?;
-    sock.send(&rbw::protocol::Request::new(
-        get_environment(),
-        rbw::protocol::Action::RekeyEntry {
-            entry: entry.clone(),
-        },
-    ))?;
-
-    let res = sock.recv()?;
-    match res {
-        rbw::protocol::Response::RekeyEntry { entry } => Ok(entry),
+    sock.send(&rbw::protocol::Request::new(get_environment(), action))?;
+    match sock.recv()? {
         rbw::protocol::Response::Error { error } => {
-            Err(anyhow::anyhow!("failed to rekey entry: {error}"))
+            Err(anyhow::anyhow!("{error}"))
         }
+        res => Ok(res),
+    }
+}
+
+pub fn rekey_cipher(
+    org_id: Option<&str>,
+    cipher: &serde_json::Value,
+) -> anyhow::Result<serde_json::Value> {
+    let res = request(rbw::protocol::Action::RekeyCipher {
+        org_id: org_id.map(str::to_string),
+        cipher: cipher.to_string(),
+    })?;
+    match res {
+        rbw::protocol::Response::RekeyCipher { cipher } => {
+            Ok(serde_json::from_str(&cipher)?)
+        }
+        _ => Err(anyhow::anyhow!("unexpected message: {res:?}")),
+    }
+}
+
+pub fn rewrap(
+    org_id: Option<&str>,
+    entry_key: Option<&str>,
+    values: Vec<String>,
+) -> anyhow::Result<Vec<Option<rbw::rekey::Rewrapped>>> {
+    let res = request(rbw::protocol::Action::Rewrap {
+        org_id: org_id.map(str::to_string),
+        entry_key: entry_key.map(str::to_string),
+        values,
+    })?;
+    match res {
+        rbw::protocol::Response::Rewrap { values } => Ok(values),
+        _ => Err(anyhow::anyhow!("unexpected message: {res:?}")),
+    }
+}
+
+pub fn rewrap_file(
+    org_id: Option<&str>,
+    entry_key: Option<&str>,
+    file_key: Option<&str>,
+    data: &[u8],
+) -> anyhow::Result<Option<rbw::rekey::RewrappedFile>> {
+    let res = request(rbw::protocol::Action::RewrapFile {
+        org_id: org_id.map(str::to_string),
+        entry_key: entry_key.map(str::to_string),
+        file_key: file_key.map(str::to_string),
+        data: rbw::base64::encode(data),
+    })?;
+    match res {
+        rbw::protocol::Response::RewrapFile { file } => Ok(file),
         _ => Err(anyhow::anyhow!("unexpected message: {res:?}")),
     }
 }

@@ -4,6 +4,19 @@
 
 ### Fixed
 
+* **If you ran `rbw migrate keys` from v1.16.0:** it left the attachments of
+  the entries it migrated unreadable. Upgrade, then run `rbw migrate keys`
+  again to repair them; `--dry-run` lists them first. Entries in the trash are
+  only repaired after being restored (#61).
+* **v1.16.0 `rbw migrate keys` also deleted data this release cannot restore:**
+  it removed passkeys, URI checksums, the password revision date and the
+  autofill setting from the login entries it migrated. Recover them from a
+  backup or export made before the migration (#61).
+* `rbw migrate keys` now moves attachments to the new per-item key and keeps
+  every field of the entry, including ones rbw does not use. A file that has no
+  key of its own is re-encrypted and uploaded again, under a new attachment id.
+  An entry with an attachment that cannot be opened is left unchanged and
+  reported (#61).
 * The release workflow now passes the tag to `tools release notes` as a
   positional argument, so the GitHub release is created (#57).
 * The release workflow's asset publish job now sets `GH_REPO`, so `gh` can

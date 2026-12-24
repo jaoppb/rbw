@@ -326,7 +326,8 @@ impl Config {
 #[derive(Debug, clap::Parser)]
 enum Migrate {
     #[command(
-        about = "Migrate entries without per-item keys to use per-item keys"
+        about = "Migrate entries without per-item keys to use per-item keys, \
+            and repair attachments broken by an earlier migration"
     )]
     Keys {
         #[arg(
